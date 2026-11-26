@@ -82,19 +82,26 @@ def _save_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date
         ))
 
 
-def _replace_plan_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date | None):
-    """Rewrite a plan's PlannedWorkouts without orphaning linked activities/feedback.
+class _DetachedChildren:
+    """Activities/feedback unhooked from workouts that are about to be deleted, plus the
+    calendar date each one should be re-linked to afterwards."""
+
+    def __init__(self, activities, feedback, act_target_date, fb_target_date):
+        self.activities = activities
+        self.feedback = feedback
+        self.act_target_date = act_target_date
+        self.fb_target_date = fb_target_date
+
+
+def _detach_children(db: Session, workouts: list[PlannedWorkout]) -> _DetachedChildren:
+    """Unlink activities/feedback from `workouts` so those workouts can be deleted.
 
     workout_activities and workout_feedback both reference planned_workouts.id (no ON DELETE),
-    so deleting the workouts outright violates those FKs on Postgres. Instead we detach the
-    children, delete + recreate the workouts, then re-link each child to the new workout on the
-    same calendar date. Nothing is deleted from workout_activities/feedback, so no synced activity
-    data is lost — any child whose date no longer has a workout is simply left unmatched (a state
-    the app already supports).
+    so deleting a linked workout outright violates those FKs on Postgres. Nothing is deleted
+    from the child tables — pair with `_relink_children` once the new workouts exist.
     """
-    old = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
-    old_ids = [w.id for w in old]
-    date_by_old_id = {w.id: w.scheduled_date for w in old}
+    old_ids = [w.id for w in workouts]
+    date_by_old_id = {w.id: w.scheduled_date for w in workouts}
 
     activities = (
         db.query(WorkoutActivity).filter(WorkoutActivity.workout_id.in_(old_ids)).all() if old_ids else []
@@ -111,36 +118,118 @@ def _replace_plan_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_da
     }
     fb_target_date = {f.id: date_by_old_id.get(f.workout_id) for f in feedback}
 
-    # Detach so the workouts can be deleted, then delete + recreate.
     for a in activities:
         a.workout_id = None
     for f in feedback:
         f.workout_id = None
     db.flush()
-    db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).delete()
-    db.flush()
-    _save_workouts(db, plan, claude_plan, goal_date)
-    db.flush()  # assign ids to the new workouts
+    return _DetachedChildren(activities, feedback, act_target_date, fb_target_date)
 
-    # Re-link children to the new workout sharing their date. workout_activities.workout_id is
-    # unique and PlannedWorkout.activity is one-to-one, so hand each new workout at most one child.
+
+def _relink_children(db: Session, plan: TrainingPlan, detached: _DetachedChildren):
+    """Re-link detached activities/feedback to the plan's workout on the same calendar date.
+
+    workout_activities.workout_id is unique and PlannedWorkout.activity/feedback are one-to-one,
+    so each workout gets at most one of each — including workouts that kept their own child
+    because they weren't replaced. A child whose date has no free workout is left unmatched
+    (a state the app already supports).
+    """
+    db.flush()  # assign ids to the new workouts
+    workouts = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
+    workout_ids = [w.id for w in workouts]
     new_id_by_date: dict[date, int] = {}
-    for w in db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all():
+    for w in workouts:
         new_id_by_date.setdefault(w.scheduled_date, w.id)
 
-    taken_by_activity: set[int] = set()
-    for a in activities:
-        wid = new_id_by_date.get(act_target_date.get(a.id))
+    def _already_linked(model) -> set[int]:
+        if not workout_ids:
+            return set()
+        return {wid for (wid,) in db.query(model.workout_id).filter(model.workout_id.in_(workout_ids))}
+
+    taken_by_activity = _already_linked(WorkoutActivity)
+    for a in detached.activities:
+        wid = new_id_by_date.get(detached.act_target_date.get(a.id))
         if wid is not None and wid not in taken_by_activity:
             a.workout_id = wid
             taken_by_activity.add(wid)
 
-    taken_by_feedback: set[int] = set()
-    for f in feedback:
-        wid = new_id_by_date.get(fb_target_date.get(f.id))
+    taken_by_feedback = _already_linked(WorkoutFeedback)
+    for f in detached.feedback:
+        wid = new_id_by_date.get(detached.fb_target_date.get(f.id))
         if wid is not None and wid not in taken_by_feedback:
             f.workout_id = wid
             taken_by_feedback.add(wid)
+
+
+def _replace_plan_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date | None):
+    """Rewrite all of a plan's PlannedWorkouts without orphaning linked activities/feedback."""
+    old = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
+    detached = _detach_children(db, old)
+    db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).delete()
+    db.flush()
+    _save_workouts(db, plan, claude_plan, goal_date)
+    _relink_children(db, plan, detached)
+
+
+def _apply_revised_weeks(db: Session, plan: TrainingPlan, revised: ClaudePlanResponse, today: date):
+    """Apply an assessed revision: replace workouts from `today` onwards, keep everything before.
+
+    Past workouts (and their activities/feedback) are never touched. Activities/feedback already
+    linked to a replaced workout (e.g. today's run, already synced) are carried over to the new
+    workout on the same date instead of blocking the delete with an FK violation.
+    """
+    existing = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
+    past_workouts = [w for w in existing if w.scheduled_date < today]
+    future_workouts = [w for w in existing if w.scheduled_date >= today]
+
+    detached = _detach_children(db, future_workouts)
+    for w in future_workouts:
+        db.delete(w)
+
+    # Merge plan_data: keep weeks the revision doesn't cover, replace the ones it does
+    revised_week_nums = {w.week_number for w in revised.weeks}
+    kept_weeks = [w for w in plan.plan_data.get("weeks", []) if w.get("week_number") not in revised_week_nums]
+    merged_weeks = kept_weeks + [w.model_dump() for w in revised.weeks]
+    merged_weeks.sort(key=lambda w: w.get("week_number", 0))
+    plan.plan_data = {**plan.plan_data, "total_weeks": len(merged_weeks), "weeks": merged_weeks}
+    db.flush()
+
+    if past_workouts:
+        # week_1_start is the Monday of the earliest workout's week
+        earliest = min(w.scheduled_date for w in past_workouts)
+        week_1_start = earliest - timedelta(days=earliest.weekday())
+    else:
+        days_until_monday = (7 - today.weekday()) % 7
+        week_1_start = today if today.weekday() == 0 else today + timedelta(days=days_until_monday)
+
+    for week in revised.weeks:
+        for workout in week.workouts:
+            if workout.type == "race" and plan.goal_date:
+                scheduled = plan.goal_date
+            else:
+                scheduled = _compute_scheduled_date(week_1_start, week.week_number, workout.day_of_week)
+                if plan.goal_date and scheduled == plan.goal_date:
+                    continue
+            if scheduled < today:
+                # The revision covers the whole current week, but days already behind us keep
+                # their existing workout — re-adding them would duplicate it.
+                continue
+
+            db.add(PlannedWorkout(
+                plan_id=plan.id,
+                week_number=week.week_number,
+                day_of_week=workout.day_of_week,
+                scheduled_date=scheduled,
+                workout_type=workout.type,
+                description=workout.description,
+                target_distance_km=workout.distance_km,
+                distance_label=workout.distance_label,
+                target_duration_minutes=workout.duration_minutes,
+                is_optional=workout.is_optional,
+                steps=[s.model_dump() for s in workout.steps],
+            ))
+
+    _relink_children(db, plan, detached)
 
 
 @router.get("/", response_model=list[PlanOut])
@@ -830,63 +919,12 @@ def assess_apply(
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Invalid plan data: {e}")
 
-    today = date.today()
-    revised_week_nums = {w.week_number for w in revised.weeks}
-
-    # Delete only future PlannedWorkout rows that will be replaced
-    db.query(PlannedWorkout).filter(
-        PlannedWorkout.plan_id == plan.id,
-        PlannedWorkout.scheduled_date >= today,
-    ).delete()
-
-    # Merge plan_data: keep past weeks, replace future weeks
-    existing_weeks = plan.plan_data.get("weeks", [])
-    past_weeks = [w for w in existing_weeks if w.get("week_number") not in revised_week_nums]
-    merged_weeks = past_weeks + [w.model_dump() for w in revised.weeks]
-    merged_weeks.sort(key=lambda w: w.get("week_number", 0))
-
-    plan.plan_data = {
-        **plan.plan_data,
-        "total_weeks": len(merged_weeks),
-        "weeks": merged_weeks,
-    }
-    db.flush()
-
-    # Save only the new future workouts using existing _save_workouts helper logic
-    # We need to compute week_1_start from existing past workouts
-    past_workouts = [w for w in plan.workouts if w.scheduled_date < today]
-    if past_workouts:
-        # Derive week_1_start from the earliest workout
-        earliest = min(w.scheduled_date for w in past_workouts)
-        # week_1_start is the Monday of that week
-        week_1_start = earliest - timedelta(days=earliest.weekday())
-    else:
-        days_until_monday = (7 - today.weekday()) % 7
-        week_1_start = today if today.weekday() == 0 else today + timedelta(days=days_until_monday)
-
-    for week in revised.weeks:
-        for workout in week.workouts:
-            if workout.type == "race" and plan.goal_date:
-                scheduled = plan.goal_date
-            else:
-                scheduled = _compute_scheduled_date(week_1_start, week.week_number, workout.day_of_week)
-                if plan.goal_date and scheduled == plan.goal_date:
-                    continue
-
-            db.add(PlannedWorkout(
-                plan_id=plan.id,
-                week_number=week.week_number,
-                day_of_week=workout.day_of_week,
-                scheduled_date=scheduled,
-                workout_type=workout.type,
-                description=workout.description,
-                target_distance_km=workout.distance_km,
-                distance_label=workout.distance_label,
-                target_duration_minutes=workout.duration_minutes,
-                is_optional=workout.is_optional,
-                steps=[s.model_dump() for s in workout.steps],
-            ))
-
-    db.commit()
+    try:
+        _apply_revised_weeks(db, plan, revised, date.today())
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.exception("assess_apply failed for plan %s", plan_id)
+        raise HTTPException(status_code=500, detail=f"Couldn't save the revised plan: {type(e).__name__}")
     db.refresh(plan)
     return plan

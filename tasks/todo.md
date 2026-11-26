@@ -57,3 +57,18 @@ then re-links each child to the new workout on the same date. No activity/feedba
 deleted (no data loss); children whose date no longer has a workout are left unmatched (a
 supported state). Verified with `tests/test_plan_workout_replace.py` running SQLite with
 foreign_keys=ON to mirror Postgres. Full suite: 33 passed.
+
+## Fix: "Save Changes" does nothing after re-assessing a plan (2026-11-26)
+- [x] Reproduce: `tests/test_assess_apply.py` (SQLite with foreign_keys=ON) — FK violation on save
+- [x] Backend: `assess_apply` carries linked activities/feedback over instead of deleting under them
+- [x] Backend: don't re-add already-past days of the current week (duplicate workouts)
+- [x] Frontend: show save errors while the Proposed Changes preview is open
+- [x] Full backend suite: 37 passed; frontend tsc clean
+
+### Review
+Root cause: `assess_apply` bulk-deleted workouts from today onwards; today's workout already had a
+synced activity, so Postgres rejected the delete (same FK as the earlier chat-adjust bug) → HTTP 500.
+The UI only rendered `assessError` when the preview was closed, so the failure was invisible.
+Fix: split `_replace_plan_workouts` into `_detach_children` / `_relink_children` and reuse them in a
+new `_apply_revised_weeks`; relink now skips workouts that already hold an activity/feedback.
+Not verified in the browser or against production Postgres (would need a live AI assess run).

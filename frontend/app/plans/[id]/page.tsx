@@ -674,6 +674,7 @@ export default function PlanDetailPage() {
 
   const handleAssessApply = async () => {
     if (!assessPreview) return;
+    setAssessError("");
     setAssessSaving(true);
     try {
       const res = await apiFetch(`/plans/${id}/assess/apply`, {
@@ -682,7 +683,7 @@ export default function PlanDetailPage() {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        setAssessError(data.detail ?? `HTTP ${res.status}`);
+        setAssessError(typeof data.detail === "string" ? data.detail : `HTTP ${res.status}`);
         return;
       }
       const updated = await res.json();
@@ -1357,6 +1358,11 @@ export default function PlanDetailPage() {
                       );
                     })}
                   </div>
+                  {assessError && (
+                    <p role="alert" className="px-6 py-2 border-t border-red-200 bg-red-50 text-sm text-red-600">
+                      Couldn&apos;t save: {assessError}
+                    </p>
+                  )}
                   <div className="px-6 py-3 border-t border-green-200 bg-green-50 flex items-center gap-3">
                     <button
                       onClick={() => { if (window.confirm("Are you sure you want to save these changes?")) handleAssessApply(); }}
