@@ -16,6 +16,7 @@ from schemas import AssessStartRequest, AssessReplyRequest, AssessApplyRequest
 from services.claude import generate_plan, chat_plan_revision, start_coaching_session, continue_coaching_chat, build_coached_plan, generate_steps_for_workouts
 from services.claude import assess_plan_chat, assess_build_plan, _build_comparison_context, AIServiceError
 from services.auth import get_current_user
+from services.weeks import new_plan_dates, next_week_start, plan_week_1_start, scheduled_date, week_number_on
 
 logger = logging.getLogger(__name__)
 
@@ -24,37 +25,36 @@ router = APIRouter(prefix="/plans", tags=["plans"])
 def _is_authorized(plan, current_user) -> bool:
     return plan.user_id == current_user.id or current_user.username == "admin"
 
-DAY_OFFSETS = {
-    "Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3,
-    "Friday": 4, "Saturday": 5, "Sunday": 6,
-}
+def _add_workouts(db: Session, plan: TrainingPlan, weeks, week_1_start: date, on_or_after: date | None = None):
+    """Create PlannedWorkouts for `weeks`, skipping any that would land before `on_or_after`.
 
+    For race plans the race workout is pinned to the goal date, nothing else is scheduled on
+    that day, and a race workout is guaranteed to exist even if the model omitted it.
+    """
+    goal_date = plan.goal_date
 
-def _compute_scheduled_date(week_1_start: date, week_number: int, day_of_week: str) -> date:
-    week_start = week_1_start + timedelta(weeks=week_number - 1)
-    return week_start + timedelta(days=DAY_OFFSETS.get(day_of_week, 0))
-
-
-def _save_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date | None):
-    today = date.today()
-    days_until_monday = (7 - today.weekday()) % 7
-    week_1_start = today if today.weekday() == 0 else today + timedelta(days=days_until_monday)
+    def _wanted(day: date) -> bool:
+        return on_or_after is None or day >= on_or_after
 
     has_race_workout = False
-    for week in claude_plan.weeks:
+    for week in weeks:
         for workout in week.workouts:
+            week_number, day_of_week = week.week_number, workout.day_of_week
             if workout.type == "race" and goal_date:
                 scheduled = goal_date
+                week_number, day_of_week = week_number_on(week_1_start, goal_date), goal_date.strftime("%A")
                 has_race_workout = True
             else:
-                scheduled = _compute_scheduled_date(week_1_start, week.week_number, workout.day_of_week)
+                scheduled = scheduled_date(week_1_start, week.week_number, workout.day_of_week)
                 if goal_date and scheduled == goal_date:
                     continue  # don't overwrite race day with a regular workout
+            if not _wanted(scheduled):
+                continue
 
             db.add(PlannedWorkout(
                 plan_id=plan.id,
-                week_number=week.week_number,
-                day_of_week=workout.day_of_week,
+                week_number=week_number,
+                day_of_week=day_of_week,
                 scheduled_date=scheduled,
                 workout_type=workout.type,
                 description=workout.description,
@@ -65,12 +65,10 @@ def _save_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date
                 steps=[s.model_dump() for s in workout.steps],
             ))
 
-    # Guarantee a race workout exists on goal_date for race plans even if Claude omitted it
-    if goal_date and not has_race_workout:
-        last_week = max((w.week_number for w in claude_plan.weeks), default=1)
+    if goal_date and not has_race_workout and _wanted(goal_date):
         db.add(PlannedWorkout(
             plan_id=plan.id,
-            week_number=last_week,
+            week_number=week_number_on(week_1_start, goal_date),
             day_of_week=goal_date.strftime("%A"),
             scheduled_date=goal_date,
             workout_type="race",
@@ -80,6 +78,11 @@ def _save_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date
             is_optional=False,
             steps=[],
         ))
+
+
+def _save_workouts(db: Session, plan: TrainingPlan, claude_plan):
+    """Create the workouts of a brand-new plan, starting next Sunday."""
+    _add_workouts(db, plan, claude_plan.weeks, next_week_start(date.today()))
 
 
 class _DetachedChildren:
@@ -161,75 +164,84 @@ def _relink_children(db: Session, plan: TrainingPlan, detached: _DetachedChildre
             taken_by_feedback.add(wid)
 
 
-def _replace_plan_workouts(db: Session, plan: TrainingPlan, claude_plan, goal_date: date | None):
-    """Rewrite all of a plan's PlannedWorkouts without orphaning linked activities/feedback."""
-    old = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
-    detached = _detach_children(db, old)
-    db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).delete()
-    db.flush()
-    _save_workouts(db, plan, claude_plan, goal_date)
-    _relink_children(db, plan, detached)
+def _apply_revised_weeks(
+    db: Session, plan: TrainingPlan, revised: ClaudePlanResponse, today: date, replace_summary: bool = False,
+):
+    """Save a revision of an existing plan (from the Adjust chat or a Re-assess).
 
+    `revised` holds the weeks from some week N onwards (N=1 for a full-plan revision); it may
+    contain more or fewer weeks than the plan had, so the plan can get longer or shorter.
 
-def _apply_revised_weeks(db: Session, plan: TrainingPlan, revised: ClaudePlanResponse, today: date):
-    """Apply an assessed revision: replace workouts from `today` onwards, keep everything before.
-
-    Past workouts (and their activities/feedback) are never touched. Activities/feedback already
-    linked to a replaced workout (e.g. today's run, already synced) are carried over to the new
-    workout on the same date instead of blocking the delete with an FK violation.
+    - The plan's start never moves: week dates come from the existing workouts' anchor.
+    - Only workouts from today (or from week N, if that's later) are replaced. Anything earlier
+      has already happened and is kept, along with its synced activity and feedback.
+    - Activities/feedback linked to a replaced workout (e.g. today's run, already synced) are
+      carried over to the new workout on the same date rather than blocking the delete with an
+      FK violation.
     """
-    existing = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
-    past_workouts = [w for w in existing if w.scheduled_date < today]
-    future_workouts = [w for w in existing if w.scheduled_date >= today]
+    if not revised.weeks:
+        raise ValueError("The revised plan has no weeks")
 
-    detached = _detach_children(db, future_workouts)
-    for w in future_workouts:
+    existing = db.query(PlannedWorkout).filter(PlannedWorkout.plan_id == plan.id).all()
+    week_1_start = plan_week_1_start(existing, today)
+    first_week = min(w.week_number for w in revised.weeks)
+    cutoff = max(today, week_1_start + timedelta(weeks=first_week - 1))
+
+    replaced = [w for w in existing if w.scheduled_date >= cutoff]
+    detached = _detach_children(db, replaced)
+    for w in replaced:
         db.delete(w)
 
-    # Merge plan_data: keep weeks the revision doesn't cover, replace the ones it does
-    revised_week_nums = {w.week_number for w in revised.weeks}
-    kept_weeks = [w for w in plan.plan_data.get("weeks", []) if w.get("week_number") not in revised_week_nums]
-    merged_weeks = kept_weeks + [w.model_dump() for w in revised.weeks]
+    # plan_data: weeks before the revision stay; so does the stored version of any revised week
+    # that is already entirely behind us (its workouts aren't being replaced either).
+    old_weeks = {w.get("week_number"): w for w in plan.plan_data.get("weeks", [])}
+    merged_weeks = [w for n, w in old_weeks.items() if n is not None and n < first_week]
+    for week in revised.weeks:
+        week_end = week_1_start + timedelta(weeks=week.week_number, days=-1)
+        if week_end < cutoff and week.week_number in old_weeks:
+            merged_weeks.append(old_weeks[week.week_number])
+        else:
+            merged_weeks.append(week.model_dump())
     merged_weeks.sort(key=lambda w: w.get("week_number", 0))
-    plan.plan_data = {**plan.plan_data, "total_weeks": len(merged_weeks), "weeks": merged_weeks}
+
+    plan.plan_data = {
+        **plan.plan_data,
+        **({"summary": revised.summary} if replace_summary else {}),
+        "total_weeks": len(merged_weeks),
+        "weeks": merged_weeks,
+    }
+    if plan.plan_type == "general":
+        plan.plan_duration_weeks = len(merged_weeks)
     db.flush()
 
-    if past_workouts:
-        # week_1_start is the Monday of the earliest workout's week
-        earliest = min(w.scheduled_date for w in past_workouts)
-        week_1_start = earliest - timedelta(days=earliest.weekday())
-    else:
-        days_until_monday = (7 - today.weekday()) % 7
-        week_1_start = today if today.weekday() == 0 else today + timedelta(days=days_until_monday)
-
-    for week in revised.weeks:
-        for workout in week.workouts:
-            if workout.type == "race" and plan.goal_date:
-                scheduled = plan.goal_date
-            else:
-                scheduled = _compute_scheduled_date(week_1_start, week.week_number, workout.day_of_week)
-                if plan.goal_date and scheduled == plan.goal_date:
-                    continue
-            if scheduled < today:
-                # The revision covers the whole current week, but days already behind us keep
-                # their existing workout — re-adding them would duplicate it.
-                continue
-
-            db.add(PlannedWorkout(
-                plan_id=plan.id,
-                week_number=week.week_number,
-                day_of_week=workout.day_of_week,
-                scheduled_date=scheduled,
-                workout_type=workout.type,
-                description=workout.description,
-                target_distance_km=workout.distance_km,
-                distance_label=workout.distance_label,
-                target_duration_minutes=workout.duration_minutes,
-                is_optional=workout.is_optional,
-                steps=[s.model_dump() for s in workout.steps],
-            ))
-
+    _add_workouts(db, plan, revised.weeks, week_1_start, on_or_after=cutoff)
     _relink_children(db, plan, detached)
+
+
+def _plan_calendar(plan: TrainingPlan, today: date) -> str:
+    """Tell the model where the plan sits on the calendar, so it can reason about which weeks
+    are done and what adding or removing a week means for the end date."""
+    week_1_start = plan_week_1_start(plan.workouts, today)
+    lines = [
+        "## Plan calendar",
+        f"Today is {today.strftime('%A %Y-%m-%d')}. Weeks run Sunday to Saturday; week 1 started "
+        f"{week_1_start} and that start date is fixed.",
+    ]
+    numbers = sorted(w.get("week_number") for w in plan.plan_data.get("weeks", []) if w.get("week_number"))
+    for n in numbers:
+        start = week_1_start + timedelta(weeks=n - 1)
+        end = start + timedelta(days=6)
+        status = "completed" if end < today else "upcoming" if start > today else "CURRENT WEEK"
+        lines.append(f"- Week {n}: {start.strftime('%a %Y-%m-%d')} to {end.strftime('%a %Y-%m-%d')} ({status})")
+    if plan.goal_date:
+        race_week = week_number_on(week_1_start, plan.goal_date)
+        lines.append(
+            f"Race day is {plan.goal_date.strftime('%A %Y-%m-%d')}, in week {race_week}, and is fixed: the race "
+            f"must stay in week {race_week}. Any weeks after it are post-race recovery."
+        )
+    else:
+        lines.append("There is no fixed end date: the plan may be made longer or shorter.")
+    return "\n".join(lines)
 
 
 @router.get("/", response_model=list[PlanOut])
@@ -276,7 +288,7 @@ def create_plan(
     db.add(plan)
     db.flush()
 
-    _save_workouts(db, plan, claude_plan, req.goal_date)
+    _save_workouts(db, plan, claude_plan)
 
     db.commit()
     db.refresh(plan)
@@ -324,7 +336,8 @@ def preview_chat(body: PreviewChatRequest, current_user: User = Depends(get_curr
         fitness_level="intermediate",
     )
     try:
-        result = chat_plan_revision(body.current_plan, req, body.history, body.message, model=body.ai_model)
+        result = chat_plan_revision(body.current_plan, req, body.history, body.message, model=body.ai_model,
+                                    calendar=new_plan_dates(body.goal_date, date.today()))
     except AIServiceError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message)
     except ValueError as e:
@@ -364,7 +377,7 @@ def save_preview(
     db.add(plan)
     db.flush()
 
-    _save_workouts(db, plan, claude_plan, body.goal_date)
+    _save_workouts(db, plan, claude_plan)
 
     db.commit()
     db.refresh(plan)
@@ -643,6 +656,8 @@ def chat_adjust(
         raise HTTPException(status_code=403, detail="Not authorized")
 
     req = _plan_to_context_request(plan)
+    # Needs plan.workouts (lazy-loaded), so build it here while the request session is open.
+    calendar = _plan_calendar(plan, date.today())
 
     def stream() -> Generator[str, None, None]:
         yield _chat_sse({"type": "status", "message": "Thinking…"})
@@ -659,7 +674,7 @@ def chat_adjust(
 
         def _work():
             try:
-                result_q.put(("ok", chat_plan_revision(plan_data, req, body.history, body.message, model=model)))
+                result_q.put(("ok", chat_plan_revision(plan_data, req, body.history, body.message, model=model, calendar=calendar)))
             except Exception as e:  # surfaced to the client as an error event
                 result_q.put(("error", str(e)))
 
@@ -694,9 +709,7 @@ def chat_adjust(
             if saved is None:
                 yield _chat_sse({"type": "error", "message": "Plan no longer exists."})
                 return
-            saved.plan_data = revised.model_dump()
-            save_db.flush()
-            _replace_plan_workouts(save_db, saved, revised, saved.goal_date)
+            _apply_revised_weeks(save_db, saved, revised, date.today(), replace_summary=True)
             save_db.commit()
             save_db.refresh(saved)
             payload_plan = PlanOut.model_validate(saved).model_dump(mode="json")
@@ -738,7 +751,7 @@ def _build_plan_context(plan: TrainingPlan) -> str:
     parts.append(f"- Schedule: {plan.schedule_description}")
     parts.append(f"- Injuries: {plan.injuries or 'None'}")
     parts.append(f"- Notes: {plan.additional_notes or 'None'}")
-    return "\n".join(parts)
+    return "\n".join(parts) + "\n\n" + _plan_calendar(plan, date.today())
 
 
 def _get_unmatched_activities(plan_id: int, db: Session) -> list:
@@ -918,6 +931,8 @@ def assess_apply(
         revised = ClaudePlanResponse.model_validate(body.revised_plan_data)
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Invalid plan data: {e}")
+    if not revised.weeks:
+        raise HTTPException(status_code=422, detail="The revised plan has no weeks")
 
     try:
         _apply_revised_weeks(db, plan, revised, date.today())

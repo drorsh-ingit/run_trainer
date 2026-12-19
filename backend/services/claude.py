@@ -6,6 +6,7 @@ import anthropic
 from anthropic import Anthropic
 from config import settings
 from schemas import PlanCreateRequest, ClaudePlanResponse, ChatMessage, CoachChatRequest
+from services.weeks import WEEK_RULE, new_plan_dates, race_week_number
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +183,7 @@ You MUST respond with valid JSON only. No prose before or after. The JSON must m
       "total_km": <float, sum of all distance_km values in this week>,
       "workouts": [
         {
-          "day_of_week": "<Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday>",
+          "day_of_week": "<Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday>",
           "type": "<easy|tempo|long_run|intervals|fartlek|hill_repeats|strides|cross_training|rest|race>",
           "description": "<specific actionable instructions, 1-3 sentences>",
           "distance_km": <float — MUST equal the sum of all segment distances in the description (e.g. 2km warmup + 4km tempo + 2km cooldown = 8km). null for rest/cross-training>,
@@ -225,13 +226,13 @@ Every workout description MUST include ALL of the following where applicable:
 - Apply the 10% rule: increase total weekly km by no more than 10% week-over-week in build phases
 - For plans longer than 8 weeks: insert a recovery week (volume reduced by 20-30%) every 4th week
 - Taper: reduce volume by 20% two weeks out, 40% the final week before the race
-- Race week: the last week ends on the goal_date — mark the race workout as type "race"
+- Race week: the goal_date falls in the last week — mark the race workout as type "race" and schedule nothing after it
 - Do NOT include a rest day on the race day itself — the race is the only workout that day
 - Long runs on weekends unless runner specifies otherwise
 - Rest days must appear at least once per week
 - Optional workouts are clearly marked is_optional: true
 - Respect the runner's schedule description exactly — honor preferred days, durations, and which runs are optional
-"""
+""" + WEEK_RULE
 
 
 GENERAL_PLAN_SYSTEM_PROMPT = """You are an expert running coach with certifications in exercise physiology.
@@ -250,7 +251,7 @@ You MUST respond with valid JSON only. No prose before or after. The JSON must m
       "total_km": <float>,
       "workouts": [
         {
-          "day_of_week": "<Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday>",
+          "day_of_week": "<Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday>",
           "type": "<easy|tempo|long_run|intervals|fartlek|hill_repeats|strides|cross_training|rest>",
           "description": "<specific actionable instructions, 1-3 sentences>",
           "distance_km": <float or null>,
@@ -268,14 +269,14 @@ Apply the 10% rule week-over-week. Insert a recovery week (−20%) every 4th wee
 Every workout description MUST include pace (min/km), HR zone (% max HR), and RPE.
 Never schedule two quality sessions back-to-back. Long runs on weekends unless specified.
 Rest days at least once per week. No race or taper phases.
-"""
+""" + WEEK_RULE
 
 
 def _build_user_prompt(req: PlanCreateRequest, today: date) -> str:
-    weeks_available = (req.goal_date - today).days // 7
+    weeks_available = race_week_number(req.goal_date, today)
     return f"""Generate a training plan for this runner:
 
-GOAL RACE: {req.goal_distance_km} km on {req.goal_date} ({weeks_available} weeks from today, {today})
+GOAL RACE: {req.goal_distance_km} km on {req.goal_date} (today is {today})
 FITNESS LEVEL: {req.fitness_level}
 CURRENT WEEKLY VOLUME: {req.current_weekly_km} km/week
 WEEKLY SCHEDULE: {req.schedule_description}
@@ -284,6 +285,7 @@ GOAL TIME: {req.goal_time if req.goal_time else "Not specified — focus on fini
 INJURIES / LIMITATIONS: {req.injuries if req.injuries else "None reported"}
 ADDITIONAL NOTES: {req.additional_notes if req.additional_notes else "None"}
 
+{new_plan_dates(req.goal_date, today)}
 The plan must span exactly {weeks_available} weeks (total_weeks = {weeks_available}).
 Week 1 starts from the current training base ({req.current_weekly_km} km/week).
 The last workout in the final week must be the race itself on {req.goal_date} with type "race".
@@ -317,7 +319,7 @@ def generate_plan(req: PlanCreateRequest, model: str = "claude-sonnet-4-6") -> C
     else:
         user_prompt = _build_user_prompt(req, today)
         system = SYSTEM_PROMPT
-        weeks = (req.goal_date - today).days // 7
+        weeks = race_week_number(req.goal_date, today)
 
     max_tokens = min(max(weeks * 1800, 16000), 32000)
 
@@ -370,7 +372,7 @@ The "plan" field must be a COMPLETE plan — never a diff or partial plan:
       "total_km": <float>,
       "workouts": [
         {
-          "day_of_week": "<Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday>",
+          "day_of_week": "<Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday>",
           "type": "<easy|tempo|long_run|intervals|fartlek|hill_repeats|strides|cross_training|rest|race>",
           "description": "<instructions with pace min/km, HR zone, RPE>",
           "distance_km": <float or null>,
@@ -384,7 +386,16 @@ The "plan" field must be a COMPLETE plan — never a diff or partial plan:
 }
 
 Keep unchanged weeks exactly as they are. Only modify what the runner asked to change.
-"""
+
+## Plan length and dates
+When a "Plan calendar" is provided below, it shows today's date and the dates of every week.
+- The plan's start date is fixed and week numbers map to those dates. Weeks marked "completed" have already happened: return them exactly as they are, and never insert, remove, or renumber weeks before the CURRENT WEEK.
+- From the current week onwards you MAY add or remove weeks when the request calls for it (e.g. "repeat week 3", "add a recovery week", "cut the last two weeks"). Number the weeks consecutively and set "total_weeks" to the new count.
+- Repeating or inserting a week pushes the following weeks one week later. If the week to repeat is already completed, schedule the repeat as the next upcoming week.
+- No fixed end date: adding a week makes the plan one week longer (the end date moves out). Say so in "message".
+- Fixed race day: the race must stay in the race week shown in the calendar, so the number of weeks up to the race cannot grow. Make room by dropping or merging another week before the race, keep the taper leading into it, and say what you gave up in "message". Keep any post-race recovery weeks; those may be extended or cut if the runner asks.
+- If it is unclear whether the runner wants the plan extended or wants the extra week to replace an existing one, ask (Format 1) before changing anything.
+""" + WEEK_RULE
 
 
 # Fields we hand the model when it revises a plan. `description` MUST be included: the model
@@ -394,6 +405,10 @@ _REVISION_WORKOUT_FIELDS = (
     "day_of_week", "type", "description", "distance_km",
     "distance_label", "duration_minutes", "is_optional",
 )
+
+
+# A revision may add weeks; budget output tokens for this many beyond the current plan.
+_EXTRA_WEEKS_HEADROOM = 4
 
 
 def _slim_plan_for_revision(plan: dict) -> dict:
@@ -419,9 +434,11 @@ def chat_plan_revision(
     history: list[ChatMessage],
     message: str,
     model: str = "claude-sonnet-4-6",
+    calendar: str = "",
 ) -> dict:
     """
     Multi-turn conversational plan adjustment.
+    `calendar` tells the model which dates the plan's weeks fall on.
     Returns {"type": "question", "message": "..."} or
             {"type": "plan", "message": "...", "plan": ClaudePlanResponse}.
     """
@@ -433,13 +450,16 @@ def chat_plan_revision(
         f"- Injuries: {req.injuries or 'None'}\n"
         f"- Notes: {req.additional_notes or 'None'}"
     )
+    if calendar:
+        plan_context += f"\n\n{calendar}"
 
     messages = []
     for msg in history:
         messages.append({"role": msg.role, "content": msg.content})
     messages.append({"role": "user", "content": message})
 
-    weeks = len(existing_plan.get("weeks", []))
+    # The revised plan may be longer than the current one — leave room for a few extra weeks.
+    weeks = len(existing_plan.get("weeks", [])) + _EXTRA_WEEKS_HEADROOM
     max_tokens = min(max(weeks * 1800, 16000), 32000)
 
     full_response = _call_model(model, CHAT_SYSTEM_PROMPT + "\n\n" + plan_context, messages, max_tokens)
@@ -491,7 +511,7 @@ You MUST respond with valid JSON only. No prose before or after. The JSON must m
       "total_km": <float>,
       "workouts": [
         {
-          "day_of_week": "<Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday>",
+          "day_of_week": "<Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday>",
           "type": "<easy|tempo|long_run|intervals|fartlek|hill_repeats|strides|cross_training|rest|race>",
           "description": "<specific instructions including pace min/km, HR zone, RPE 1-10>",
           "distance_km": <float or null>,
@@ -516,7 +536,7 @@ Apply 10% weekly volume rule. Insert a recovery week (−20%) every 4th week.
 
 Phase 3 — Taper (theme prefix "Taper:"):
 Reduce volume 20% two weeks out, 40% the week before the race. Maintain intensity but cut volume.
-Final week ends on goal_date with a "race" type workout. Do NOT add a rest day on the race day — the race is the only workout that day.
+The goal_date falls in the final week before Recovery, as a "race" type workout. Do NOT add a rest day on the race day — the race is the only workout that day.
 
 Phase 4 — Recovery (theme prefix "Recovery:"):
 3 weeks post-race. Week 1: very easy walking/light jogging, mobility. Week 2: gentle easy runs.
@@ -528,7 +548,7 @@ Week 3: return to comfortable running. No intensity.
 - Long runs on weekends unless runner specifies otherwise
 - Rest days at least once per week
 - Respect the runner's schedule and preferred days exactly
-"""
+""" + WEEK_RULE
 
 
 def start_coaching_session(req: PlanCreateRequest, model: str = "claude-sonnet-4-6") -> dict:
@@ -598,7 +618,7 @@ def continue_coaching_chat(history: list[ChatMessage], message: str, model: str 
 def build_coached_plan(req: PlanCreateRequest, history: list[ChatMessage], model: str = "claude-sonnet-4-6") -> ClaudePlanResponse:
     today = date.today()
     if req.goal_date:
-        weeks_available = (req.goal_date - today).days // 7
+        weeks_available = race_week_number(req.goal_date, today)
         total_weeks = weeks_available + 3  # include 3 recovery weeks post-race
     else:
         weeks_available = req.plan_duration_weeks
@@ -618,7 +638,7 @@ def build_coached_plan(req: PlanCreateRequest, history: list[ChatMessage], model
             f"Great, thanks for the consultation. Now please build a complete training plan.\n\n"
             f"Here is our conversation:\n{convo}\n\n"
             f"Runner profile:\n"
-            f"- Goal: {race_label} on {req.goal_date} ({weeks_available} weeks away)\n"
+            f"- Goal: {race_label} on {req.goal_date}\n"
             f"- Current weekly volume: {req.current_weekly_km} km/week\n"
             f"- Fitness level: {req.fitness_level}\n"
             f"- Schedule: {req.schedule_description}\n"
@@ -631,6 +651,7 @@ def build_coached_plan(req: PlanCreateRequest, history: list[ChatMessage], model
             f"Taper phase: reduce mileage and intensity to arrive fresh while maintaining sharpness.\n"
             f"Recovery phase: post-race recovery plan with reduced load, mobility, and gentle return to running.\n\n"
             f"Please outline weekly mileage progression and key sessions for each phase and explain the main purpose of the phase.\n\n"
+            f"{new_plan_dates(req.goal_date, today)}\n"
             f"The plan must span exactly {weeks_available} weeks to race day (total_weeks = {total_weeks} including 3 recovery weeks).\n"
             f"Week 1 starts from {req.current_weekly_km} km/week base.\n"
             f"The last workout in week {weeks_available} must be the race on {req.goal_date} with type 'race'.\n"
@@ -686,7 +707,10 @@ Format 2 — when you have enough context and are ready to build a revised plan:
 - Follow-up messages: Refine your understanding based on the runner's answers
 - Declare ready after 1-2 exchanges once you have meaningful context
 - Be warm, specific, and coach-like — not robotic
-"""
+
+## Plan length
+The runner context includes a "Plan calendar" with today's date and each week's dates. The remaining plan does not have to keep its current length: you can propose adding weeks (e.g. repeating a week, an extra recovery week) or removing weeks. Without a fixed race day this simply moves the end date; with a fixed race day the race must stay in its week, so extra weeks before it must be made up by dropping or merging others (post-race recovery weeks stay). If the runner asks for something like "repeat week 3" and it is unclear whether the plan should get longer, ask. State any change in length in your "ready" summary.
+""" + WEEK_RULE
 
 ASSESS_BUILD_PROMPT = """You are an expert running coach revising a runner's training plan based on their actual performance data.
 
@@ -697,12 +721,12 @@ You MUST respond with valid JSON only. No prose before or after. The JSON must m
   "total_weeks": <number of future weeks included>,
   "weeks": [
     {
-      "week_number": <MUST match original week numbering — do NOT renumber>,
+      "week_number": <int — continues the original numbering; see rules below>,
       "theme": "<theme>",
       "total_km": <float>,
       "workouts": [
         {
-          "day_of_week": "<Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday>",
+          "day_of_week": "<Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday>",
           "type": "<easy|tempo|long_run|intervals|fartlek|hill_repeats|strides|cross_training|rest|race>",
           "description": "<instructions with pace min/km, HR zone, RPE>",
           "distance_km": <float or null>,
@@ -717,12 +741,14 @@ You MUST respond with valid JSON only. No prose before or after. The JSON must m
 
 ## Key rules
 - ONLY output the future weeks. Past weeks are locked.
-- Preserve original week_number values exactly — do NOT renumber
+- Your first week MUST have the same week_number as the first week of the "Current future plan", and numbers must be consecutive from there. The "Plan calendar" in the runner context shows the dates each week_number falls on.
+- You MAY change how many weeks remain when the conversation calls for it: insert or repeat a week (the following weeks shift one later and are renumbered), append weeks at the end, or drop weeks. Otherwise keep the same weeks.
+- No fixed race day: adding a week makes the plan longer. Fixed race day: the race must stay in the race week shown in the calendar — make room by dropping or merging another week before it, keep the taper leading into it, and keep any post-race recovery weeks.
 - Preserve the overall plan goals and race date
 - Adjustments should be evidence-based: if the runner is consistently running slower/faster than planned, adjust paces. If they're missing volume, scale back. If they're exceeding expectations, consider progression.
 - Keep the plan's structure and weekly schedule pattern unless the runner requests otherwise
 - Every workout description MUST include pace (min/km), HR zone (% max HR), and RPE
-"""
+""" + WEEK_RULE
 
 
 def _build_comparison_context(workouts_with_activities: list, plan_data: dict, unmatched_activities: list = None) -> str:
@@ -878,7 +904,7 @@ def assess_build_plan(
         f"## Runner context:\n{plan_context}"
     )
 
-    future_week_count = len(future_plan.get("weeks", []))
+    future_week_count = len(future_plan.get("weeks", [])) + _EXTRA_WEEKS_HEADROOM
     max_tokens = min(max(future_week_count * 1800, 16000), 32000)
 
     raw_text = _extract_json(_call_model(model, ASSESS_BUILD_PROMPT, [{"role": "user", "content": build_prompt}], max_tokens))

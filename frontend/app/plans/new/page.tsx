@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Nav from "../../components/Nav";
 import GeneratingProgress from "../../components/GeneratingProgress";
 import { apiFetch, useRequireAuth } from "../../hooks/useAuth";
+import { sortByDay } from "../../lib/week";
 
 const FITNESS_LEVELS = ["beginner", "intermediate", "advanced"];
 const GRADUALNESS = ["conservative", "moderate", "aggressive"];
@@ -18,26 +19,6 @@ const AI_MODELS = [
   { value: "gpt-4o-mini",               label: "GPT-4o mini",       badge: "Balanced",       provider: "OpenAI"    },
   { value: "gpt-3.5-turbo",             label: "GPT-3.5 Turbo",     badge: "Fast & cheap",   provider: "OpenAI"    },
 ];
-
-const DAY_OFFSETS: Record<string, number> = {
-  Monday: 0, Tuesday: 1, Wednesday: 2, Thursday: 3,
-  Friday: 4, Saturday: 5, Sunday: 6,
-};
-
-function computeWorkoutDate(weekNumber: number, dayOfWeek: string, goalDate: string): string {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const dow = today.getDay(); // 0=Sun, 1=Mon...
-  const daysUntilMonday = dow === 1 ? 0 : (8 - dow) % 7;
-  const week1Start = new Date(today);
-  week1Start.setDate(today.getDate() + daysUntilMonday);
-  const weekStart = new Date(week1Start);
-  weekStart.setDate(week1Start.getDate() + (weekNumber - 1) * 7);
-  const offset = DAY_OFFSETS[dayOfWeek] ?? 0;
-  const d = new Date(weekStart);
-  d.setDate(weekStart.getDate() + offset);
-  return d.toISOString().slice(0, 10);
-}
 
 const WORKOUT_COLORS: Record<string, string> = {
   easy: "bg-green-100 text-green-800",
@@ -709,7 +690,7 @@ export default function NewPlanPage() {
                     <span className="text-sm text-gray-400">{week.total_km} km</span>
                   </div>
                   <div className="space-y-2.5">
-                    {week.workouts.map((w, i) => (
+                    {sortByDay(week.workouts).map((w, i) => (
                       <div key={i} className="flex gap-3 items-start">
                         <span className="text-xs text-gray-400 w-20 pt-0.5 shrink-0">{w.day_of_week}</span>
                         <div className="flex-1">

@@ -72,3 +72,46 @@ The UI only rendered `assessError` when the preview was closed, so the failure w
 Fix: split `_replace_plan_workouts` into `_detach_children` / `_relink_children` and reuse them in a
 new `_apply_revised_weeks`; relink now skips workouts that already hold an activity/feedback.
 Not verified in the browser or against production Postgres (would need a live AI assess run).
+
+## Flexible plan length + stable dates when adjusting / reassessing (2026-11-26)
+- [x] `_plan_week_1_start`: anchor week 1 from the plan's own workouts (adjust used to restart at next Monday)
+- [x] `_apply_revised_weeks` is the single save path for Adjust chat and Re-assess; replaces only from today on
+- [x] Revisions may add/remove weeks; `total_weeks` and (general plans) `plan_duration_weeks` follow
+- [x] `_plan_calendar`: coach is told today's date, each week's dates/status, and whether the end is fixed
+- [x] Prompts: length rules for adjust, reassess Q&A and reassess build; race day stays fixed
+- [x] Preview: "Plan length: N → M weeks", "new" badge, removed weeks
+- [x] Tests: `test_plan_dates.py` (pure), `test_plan_revision_save.py` (DB, FK on; replaces
+      `test_assess_apply.py` + `test_plan_workout_replace.py`). Full suite: 49 passed
+
+### Review
+Verified with real model calls on a scratch copy of the dev DB (general plan, mid-way):
+- Adjust "Please repeat week 3" → repeat inserted as next week, 12 → 13 weeks, start date and past
+  workouts unchanged.
+- Re-assess "add a recovery week, one week longer" → 13 → 14 weeks, saved, no duplicate days.
+
+Finished 2026-12-19:
+- [x] Preview matches weeks by content (`frontend/app/plans/[id]/weekDiff.ts`), so an inserted or
+      dropped week no longer makes every later week look changed; moved weeks say "was week N".
+- [x] Frontend tests: `npm test` (Node's built-in runner, no new dependency), 7 tests.
+- [x] Race plan, real model, scratch DB: Adjust and Re-assess each inserted a recovery week and
+      dropped another; stayed 8 weeks, race day fixed, past workouts and synced activities kept.
+- [x] Re-assess preview and Save checked in the browser.
+
+Not verified: production Postgres.
+Known gap: moving a race date from chat.
+
+## Weeks run Sunday to Saturday everywhere (2026-12-19)
+- [x] `backend/services/weeks.py` owns all week/date arithmetic; new plans start on a Sunday
+- [x] Every plan prompt states the Sunday-Saturday week and the real dates of week 1 and race day
+- [x] Race plans: the race stays in its own week; post-race recovery weeks are kept (the prompts
+      had wrongly said the race must be in the final week)
+- [x] Saved plans are converted at backend startup (`renumber_monday_plan`): no date changes, Sundays
+      move to the next week number. Runs once per plan, a no-op afterwards
+- [x] Plan page shows the plan's own week numbers instead of counting the groups it draws
+
+### Review
+Conversion checked on a copy of the dev DB: every date unchanged, second run a no-op. Real model
+(scratch DB): built a plan with a Sunday race, then inserted a recovery week; taper finished the
+week before, race and recovery weeks stayed put. Plan page and calendar checked in the browser.
+Not verified: production Postgres. Workouts already pushed to Garmin/Intervals keep their old
+"Week N" titles until pushed again.

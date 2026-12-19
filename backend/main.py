@@ -3,7 +3,7 @@ import traceback
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from database import Base, engine
+from database import Base, SessionLocal, engine
 from config import settings
 from routers import plans, strava, workouts, auth, garmin as garmin_router, intervals as intervals_router, admin
 
@@ -16,6 +16,23 @@ logger = logging.getLogger("run_trainer")
 Base.metadata.create_all(bind=engine)
 
 from sqlalchemy import text
+from models.models import TrainingPlan
+from services.weeks import renumber_monday_plan
+
+
+def renumber_monday_plans():
+    """One-off conversion of plans saved before weeks ran Sunday to Saturday (a no-op afterwards)."""
+    with SessionLocal() as db:
+        for (plan_id,) in db.query(TrainingPlan.id).all():
+            try:
+                if renumber_monday_plan(db.get(TrainingPlan, plan_id)):
+                    db.commit()
+                    logger.info("Plan %s renumbered to Sunday-Saturday weeks", plan_id)
+            except Exception:
+                db.rollback()
+                logger.exception("Could not renumber plan %s", plan_id)
+
+
 _migrations = [
     "ALTER TABLE planned_workouts ADD COLUMN IF NOT EXISTS steps JSON",
     "ALTER TABLE strava_tokens ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id)",
@@ -35,6 +52,8 @@ for stmt in _migrations:
             conn.commit()
     except Exception:
         pass  # column already exists or syntax not supported
+
+renumber_monday_plans()
 
 app = FastAPI(title="Run Trainer API", version="0.1.0")
 

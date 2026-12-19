@@ -8,6 +8,8 @@ import GarminModal from "../../components/GarminModal";
 import IntervalsModal from "../../components/IntervalsModal";
 import GeneratingProgress from "../../components/GeneratingProgress";
 import { apiFetch, useRequireAuth } from "../../hooks/useAuth";
+import { DAY_NAMES, sortByDay } from "../../lib/week";
+import { alignWeeks, type DiffWeek, type DiffWorkout } from "./weekDiff";
 
 type WorkoutActivity = {
   strava_activity_id: string;
@@ -70,8 +72,8 @@ const WORKOUT_COLORS: Record<string, string> = {
   race: "bg-pink-100 text-pink-800",
 };
 
-// Return the ISO date string of the Sunday that starts the Israeli week for a given date
-function israeliWeekStart(dateStr: string): string {
+// A key for the Sunday-to-Saturday week a date falls in
+function weekKey(dateStr: string): string {
   const d = new Date(dateStr + "T00:00:00");
   d.setDate(d.getDate() - d.getDay()); // d.getDay(): 0=Sun → subtract 0; 6=Sat → subtract 6
   return d.toISOString().slice(0, 10);
@@ -86,8 +88,6 @@ const AI_MODELS = [
   { value: "gpt-3.5-turbo",             label: "GPT-3.5 Turbo",     badge: "Fast & cheap",   provider: "OpenAI"    },
 ];
 
-const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-
 function isStaleGarminSession(msg: string) {
   return /session expired|reconnect|stale|401|403/i.test(msg);
 }
@@ -99,14 +99,15 @@ function dayOfWeekFromDate(dateStr: string): string {
 function groupByWeek(workouts: Workout[]) {
   const map = new Map<string, Workout[]>();
   for (const w of workouts) {
-    const key = israeliWeekStart(w.scheduled_date);
+    const key = weekKey(w.scheduled_date);
     if (!map.has(key)) map.set(key, []);
     map.get(key)!.push(w);
   }
-  // Sort each week's workouts by date, then sort weeks chronologically and number them
+  // Sort each week's workouts by date, then sort weeks chronologically. The number is the plan's
+  // own week number, so the page, the calendar and the coach all mean the same week.
   const sorted = Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   for (const [, ws] of sorted) ws.sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date));
-  return sorted.map(([, ws], i) => [i + 1, ws] as [number, Workout[]]);
+  return sorted.map(([, ws]) => [ws[0].week_number, ws] as [number, Workout[]]);
 }
 
 
@@ -1236,16 +1237,34 @@ export default function PlanDetailPage() {
 
             {/* Diff + actions when preview is ready */}
             {assessPreview && plan && (() => {
-              type DiffWorkout = { day_of_week: string; type: string; description?: string; distance_km?: number | null; distance_label?: string | null; duration_minutes?: number | null; is_optional?: boolean };
-              type DiffWeek = { week_number: number; theme?: string; total_km?: number; workouts?: DiffWorkout[] };
               const oldWeeks = (plan.plan_data?.weeks ?? []) as DiffWeek[];
               const newWeeks = ((assessPreview as { weeks?: unknown[] }).weeks ?? []) as DiffWeek[];
+              // The revision covers everything from its first week on, so it can make the plan longer or shorter.
+              const firstNewWeek = Math.min(...newWeeks.map(w => w.week_number));
+              const revisedOldWeeks = oldWeeks.filter(w => w.week_number >= firstNewWeek);
+              const newTotal = oldWeeks.length - revisedOldWeeks.length + newWeeks.length;
               return (
                 <>
                   <div className="px-6 py-4 border-t border-amber-200 bg-amber-50 space-y-2 max-h-[50vh] overflow-y-auto">
                     <h3 className="text-sm font-semibold text-amber-900">Proposed Changes</h3>
-                    {newWeeks.map(nw => {
-                      const ow = oldWeeks.find(w => w.week_number === nw.week_number);
+                    {newWeeks.length > 0 && newTotal !== oldWeeks.length && (
+                      <p className="text-xs text-amber-800">
+                        Plan length: {oldWeeks.length} &rarr; {newTotal} weeks
+                        {" "}({newTotal > oldWeeks.length ? "ends later" : "ends earlier"})
+                      </p>
+                    )}
+                    {alignWeeks(revisedOldWeeks, newWeeks).map(({ old: ow, new: nw }) => {
+                      if (!nw) {
+                        return (
+                          <div key={`removed-${ow.week_number}`} className="border border-red-200 rounded-lg bg-white px-3 py-2 flex items-center justify-between text-sm">
+                            <span className="font-medium text-gray-400 line-through">
+                              Week {ow.week_number}
+                              {ow.theme && <span className="font-normal ml-1">({ow.theme})</span>}
+                            </span>
+                            <span className="text-xs text-red-600 font-medium">removed</span>
+                          </div>
+                        );
+                      }
                       const sumKm = (workouts?: { distance_km?: number | null }[]) =>
                         (workouts ?? []).reduce((s, w) => s + (w.distance_km ?? 0), 0);
                       const oldKm = sumKm(ow?.workouts);
@@ -1266,6 +1285,10 @@ export default function PlanDetailPage() {
                           >
                             <span className="font-medium text-gray-800">
                               Week {nw.week_number}
+                              {!ow && <span className="ml-1.5 text-[10px] uppercase tracking-wide bg-green-100 text-green-700 rounded px-1.5 py-0.5">new</span>}
+                              {ow && ow.week_number !== nw.week_number && (
+                                <span className="text-gray-400 font-normal ml-1">was week {ow.week_number}</span>
+                              )}
                               {nw.theme && <span className="text-gray-400 font-normal ml-1">({nw.theme})</span>}
                             </span>
                             <span className="flex items-center gap-2 text-xs">
@@ -1291,7 +1314,7 @@ export default function PlanDetailPage() {
                               !o || o.type !== n.type || o.distance_km !== n.distance_km
                               || o.duration_minutes !== n.duration_minutes || o.is_optional !== n.is_optional
                               || (o.description ?? "") !== (n.description ?? "");
-                            const removedWorkouts = (ow?.workouts ?? []).filter(owk => !(nw.workouts ?? []).some(n => n.day_of_week === owk.day_of_week));
+                            const removedWorkouts = sortByDay(ow?.workouts ?? []).filter(owk => !(nw.workouts ?? []).some(n => n.day_of_week === owk.day_of_week));
                             return (
                             <div className="px-3 pb-2 space-y-1 border-t border-amber-100">
                               {removedWorkouts.map((owk, ri) => (
@@ -1308,7 +1331,7 @@ export default function PlanDetailPage() {
                                   )}
                                 </details>
                               ))}
-                              {(nw.workouts ?? []).map((nwk, wi) => {
+                              {sortByDay(nw.workouts ?? []).map((nwk, wi) => {
                                 const owk = ow?.workouts?.find(w => w.day_of_week === nwk.day_of_week);
                                 const changed = isChanged(owk, nwk);
                                 const metricsChanged = !owk || owk.type !== nwk.type || owk.distance_km !== nwk.distance_km || owk.duration_minutes !== nwk.duration_minutes || owk.is_optional !== nwk.is_optional;
