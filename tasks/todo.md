@@ -115,3 +115,15 @@ Conversion checked on a copy of the dev DB: every date unchanged, second run a n
 week before, race and recovery weeks stayed put. Plan page and calendar checked in the browser.
 Not verified: production Postgres. Workouts already pushed to Garmin/Intervals keep their old
 "Week N" titles until pushed again.
+
+## Switch to Claude Opus 5.5 and Sonnet 5.5 (2026-12-19)
+- [x] Model list lives in `backend/services/ai_models.py` and `frontend/app/lib/aiModels.ts`
+- [x] Plans saved with Opus 5 / Sonnet 4.6 use the successor automatically; no data change
+- [x] Both new models think by default, which counts toward max_tokens: `_call_model` adds headroom
+- [x] Truncated and declined answers now raise a clear error
+- [x] Step generation and match scoring use Sonnet 5.5 at low effort; everything else, default effort
+
+### Review
+Every request type run for real on scratch data: adjust, assess, build and coach start on both
+models, plus match scoring and workout steps on Sonnet 5.5. Dropdowns checked in the browser.
+Not verified: a 46-week plan on the new models.

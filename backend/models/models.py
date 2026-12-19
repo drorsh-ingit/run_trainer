@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Text, Boo
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database import Base
+from services.ai_models import DEFAULT_MODEL
 
 
 class User(Base):
@@ -30,7 +31,7 @@ class TrainingPlan(Base):
     injuries = Column(Text, default="")
     additional_notes = Column(Text, default="")
     plan_data = Column(JSON)                # full plan from Claude
-    ai_model = Column(String, nullable=True, default="claude-sonnet-4-6")
+    ai_model = Column(String, nullable=True, default=DEFAULT_MODEL)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     is_active = Column(Boolean, default=True)

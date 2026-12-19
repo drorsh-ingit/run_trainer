@@ -15,6 +15,7 @@ from schemas import ClaudePlanResponse, PlanChatRequest, CoachChatRequest
 from schemas import AssessStartRequest, AssessReplyRequest, AssessApplyRequest
 from services.claude import generate_plan, chat_plan_revision, start_coaching_session, continue_coaching_chat, build_coached_plan, generate_steps_for_workouts
 from services.claude import assess_plan_chat, assess_build_plan, _build_comparison_context, AIServiceError
+from services.ai_models import current_model
 from services.auth import get_current_user
 from services.weeks import new_plan_dates, next_week_start, plan_week_1_start, scheduled_date, week_number_on
 
@@ -668,7 +669,7 @@ def chat_adjust(
         # NB: read everything the worker needs off the ORM `plan` here, on the request thread —
         # SQLAlchemy sessions are not thread-safe, and touching `plan.plan_data` from the worker
         # detaches the instance ("not persistent within this Session") before the later save.
-        model = body.ai_model or plan.ai_model or "claude-sonnet-4-6"
+        model = current_model(body.ai_model or plan.ai_model)
         plan_data = plan.plan_data
         result_q: queue.Queue = queue.Queue(maxsize=1)
 
@@ -803,7 +804,7 @@ def assess_start(
     def stream() -> Generator[str, None, None]:
         yield _chat_sse({"type": "status", "message": "Analyzing your training…"})
         try:
-            model = body.ai_model or plan.ai_model or "claude-sonnet-4-6"
+            model = current_model(body.ai_model or plan.ai_model)
             result = assess_plan_chat(
                 comparison, future_plan, plan_context,
                 history=[],
@@ -836,7 +837,7 @@ def assess_reply(
     def stream() -> Generator[str, None, None]:
         yield _chat_sse({"type": "status", "message": "Thinking…"})
         try:
-            model = body.ai_model or plan.ai_model or "claude-sonnet-4-6"
+            model = current_model(body.ai_model or plan.ai_model)
             result = assess_plan_chat(
                 comparison, future_plan, plan_context,
                 history=body.history,
@@ -870,7 +871,7 @@ def assess_build(
     def stream() -> Generator[str, None, None]:
         yield _chat_sse({"type": "status", "message": "Building revised plan…"})
 
-        model = body.ai_model or plan.ai_model or "claude-sonnet-4-6"
+        model = current_model(body.ai_model or plan.ai_model)
         from schemas import ChatMessage
         chat_history = [ChatMessage(role=m.role, content=m.content) for m in body.history]
 

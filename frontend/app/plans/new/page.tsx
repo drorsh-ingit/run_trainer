@@ -5,20 +5,12 @@ import { useRouter } from "next/navigation";
 import Nav from "../../components/Nav";
 import GeneratingProgress from "../../components/GeneratingProgress";
 import { apiFetch, useRequireAuth } from "../../hooks/useAuth";
+import { AI_MODELS, DEFAULT_MODEL } from "../../lib/aiModels";
 import { sortByDay } from "../../lib/week";
 
 const FITNESS_LEVELS = ["beginner", "intermediate", "advanced"];
 const GRADUALNESS = ["conservative", "moderate", "aggressive"];
 const GENDERS = ["", "male", "female", "other"];
-
-const AI_MODELS = [
-  { value: "claude-opus-5",              label: "Claude Opus 5",     badge: "Most capable",  provider: "Anthropic" },
-  { value: "claude-sonnet-4-6",         label: "Claude Sonnet 4.6", badge: "Balanced",       provider: "Anthropic" },
-  { value: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5",  badge: "Fast & cheap",   provider: "Anthropic" },
-  { value: "gpt-4o",                    label: "GPT-4o",            badge: "Most capable",   provider: "OpenAI"    },
-  { value: "gpt-4o-mini",               label: "GPT-4o mini",       badge: "Balanced",       provider: "OpenAI"    },
-  { value: "gpt-3.5-turbo",             label: "GPT-3.5 Turbo",     badge: "Fast & cheap",   provider: "OpenAI"    },
-];
 
 const WORKOUT_COLORS: Record<string, string> = {
   easy: "bg-green-100 text-green-800",
@@ -122,7 +114,7 @@ export default function NewPlanPage() {
     gradualness_preference: "moderate",
     goal_time: "",
     additional_notes: "",
-    ai_model: "claude-sonnet-4-6",
+    ai_model: DEFAULT_MODEL,
   });
 
   // Q&A chat state

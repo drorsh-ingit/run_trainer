@@ -6,6 +6,7 @@ import anthropic
 from anthropic import Anthropic
 from config import settings
 from schemas import PlanCreateRequest, ClaudePlanResponse, ChatMessage, CoachChatRequest
+from services.ai_models import DEFAULT_MODEL
 from services.weeks import WEEK_RULE, new_plan_dates, race_week_number
 
 logger = logging.getLogger(__name__)
@@ -90,8 +91,17 @@ def _text_from_anthropic_content(content) -> str:
     )
 
 
-def _call_model(model: str, system: str, messages: list[dict], max_tokens: int) -> str:
-    """Unified call that routes to Anthropic or OpenAI based on the model name."""
+# Thinking counts toward max_tokens, so allow for it on top of the space the reply needs. Only
+# tokens actually generated are billed.
+_THINKING_HEADROOM = 16000
+
+
+def _call_model(model: str, system: str, messages: list[dict], max_tokens: int, effort: str | None = None) -> str:
+    """Unified call that routes to Anthropic or OpenAI based on the model name.
+
+    `max_tokens` is the space the reply itself needs. `effort` (Claude only) overrides how hard
+    the model thinks; leave it unset for the model's own default.
+    """
     if model.startswith("gpt-"):
         from openai import BadRequestError, AuthenticationError as OAIAuthError
         from openai import RateLimitError as OAIRateLimit, APIConnectionError as OAIConnError
@@ -132,9 +142,10 @@ def _call_model(model: str, system: str, messages: list[dict], max_tokens: int) 
             # message() blocks until complete and returns the same Message shape.
             with client.messages.stream(
                 model=model,
-                max_tokens=max_tokens,
+                max_tokens=max_tokens + _THINKING_HEADROOM,
                 system=system,
                 messages=messages,
+                **({"output_config": {"effort": effort}} if effort else {}),
             ) as stream:
                 response = stream.get_final_message()
         except anthropic.AuthenticationError as e:
@@ -150,12 +161,18 @@ def _call_model(model: str, system: str, messages: list[dict], max_tokens: int) 
             err_msg = str(e).lower()
             if "credit" in err_msg or "balance" in err_msg or "billing" in err_msg:
                 logger.error("Anthropic billing issue: %s", e)
-                raise AIServiceError("AI service billing issue. Please contact support.", 502) from e
+                raise AIServiceError("Anthropic API credits depleted. Add credits at console.anthropic.com.", 402) from e
             logger.error("Anthropic bad request: %s", e)
             raise AIServiceError(f"AI request failed: {e}", 400) from e
         except anthropic.APIError as e:
             logger.error("Anthropic API error: %s", e)
             raise AIServiceError("AI service error. Please try again later.", 502) from e
+        if response.stop_reason == "max_tokens":
+            logger.error("Anthropic response truncated (model=%s, max_tokens=%d)", model, max_tokens)
+            raise AIServiceError("The AI's answer was too long to finish. Please try again.", 502)
+        if response.stop_reason == "refusal":
+            logger.error("Anthropic declined the request (model=%s, details=%s)", model, response.stop_details)
+            raise AIServiceError("The AI declined this request. Try rewording it or choosing another model.", 502)
         text = _text_from_anthropic_content(response.content)
         if not text:
             logger.error(
@@ -309,7 +326,7 @@ There is no race at the end — focus on building and maintaining fitness.
 """
 
 
-def generate_plan(req: PlanCreateRequest, model: str = "claude-sonnet-4-6") -> ClaudePlanResponse:
+def generate_plan(req: PlanCreateRequest, model: str = DEFAULT_MODEL) -> ClaudePlanResponse:
     today = date.today()
 
     if req.plan_type == "general":
@@ -433,7 +450,7 @@ def chat_plan_revision(
     req: PlanCreateRequest,
     history: list[ChatMessage],
     message: str,
-    model: str = "claude-sonnet-4-6",
+    model: str = DEFAULT_MODEL,
     calendar: str = "",
 ) -> dict:
     """
@@ -551,7 +568,7 @@ Week 3: return to comfortable running. No intensity.
 """ + WEEK_RULE
 
 
-def start_coaching_session(req: PlanCreateRequest, model: str = "claude-sonnet-4-6") -> dict:
+def start_coaching_session(req: PlanCreateRequest, model: str = DEFAULT_MODEL) -> dict:
     """
     Sends runner profile to Claude and gets the opening questions.
     Returns {"type": "question", "message": "..."}
@@ -599,7 +616,7 @@ def start_coaching_session(req: PlanCreateRequest, model: str = "claude-sonnet-4
         return {"type": "question", "message": raw}
 
 
-def continue_coaching_chat(history: list[ChatMessage], message: str, model: str = "claude-sonnet-4-6") -> dict:
+def continue_coaching_chat(history: list[ChatMessage], message: str, model: str = DEFAULT_MODEL) -> dict:
     """
     Continue the Q&A coaching conversation.
     Returns {"type": "question", "message": "..."} or {"type": "ready", "message": "..."}
@@ -615,7 +632,7 @@ def continue_coaching_chat(history: list[ChatMessage], message: str, model: str 
         return {"type": "question", "message": raw}
 
 
-def build_coached_plan(req: PlanCreateRequest, history: list[ChatMessage], model: str = "claude-sonnet-4-6") -> ClaudePlanResponse:
+def build_coached_plan(req: PlanCreateRequest, history: list[ChatMessage], model: str = DEFAULT_MODEL) -> ClaudePlanResponse:
     today = date.today()
     if req.goal_date:
         weeks_available = race_week_number(req.goal_date, today)
@@ -853,7 +870,7 @@ def assess_plan_chat(
     plan_context: str,
     history: list[ChatMessage],
     message: str,
-    model: str = "claude-sonnet-4-6",
+    model: str = DEFAULT_MODEL,
 ) -> dict:
     """
     Q&A phase of plan assessment.
@@ -885,7 +902,7 @@ def assess_build_plan(
     future_plan: dict,
     plan_context: str,
     history: list[ChatMessage],
-    model: str = "claude-sonnet-4-6",
+    model: str = DEFAULT_MODEL,
 ) -> ClaudePlanResponse:
     """
     Build the revised future plan based on the assessment conversation.
@@ -984,28 +1001,12 @@ def generate_steps_for_workouts(workouts: list[dict]) -> dict[int, list[dict]]:
     workouts: list of {"id": int, "type": str, "description": str}
     Returns: {workout_id: [step, ...]}
     """
-    client = _get_client()
-
     batch_prompt = "Generate steps for these workouts:\n" + json.dumps(workouts, indent=2)
 
-    try:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=_steps_max_tokens(len(workouts)),
-            system=STEPS_SYSTEM,
-            messages=[{"role": "user", "content": batch_prompt}],
-        )
-    except anthropic.APIError as e:
-        logger.error("Steps generation API error: %s", e)
-        raise AIServiceError("Could not generate workout steps. Please try again.", 502) from e
-
-    # A truncated response yields unparseable JSON; fail loudly instead of
-    # returning nothing (which previously showed up as a silent "pushed 0").
-    if response.stop_reason == "max_tokens":
-        logger.error("Steps generation truncated (max_tokens) for %d workout(s)", len(workouts))
-        raise AIServiceError("Workout steps were too long to generate at once. Please try again.", 502)
-
-    raw = _extract_json(_text_from_anthropic_content(response.content))
+    raw = _extract_json(_call_model(
+        DEFAULT_MODEL, STEPS_SYSTEM, [{"role": "user", "content": batch_prompt}],
+        _steps_max_tokens(len(workouts)), effort="low",
+    ))
 
     try:
         data = json.loads(raw)
@@ -1066,8 +1067,6 @@ def generate_match_analysis(
     distance_label: str | None = None,
 ) -> tuple[int, str]:
     """Use Claude to score an activity against its planned workout."""
-    client = _get_client()
-
     def fmt_pace(p):
         if p is None:
             return "unknown"
@@ -1141,21 +1140,10 @@ Actual activity:
             )
         prompt += "\n\nStrava laps:\n" + "\n".join(lap_lines)
 
-    try:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=500,
-            system=_MATCH_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-    except anthropic.APIError as e:
-        logger.error("Match analysis API error: %s", e)
-        if "credit balance" in str(e).lower():
-            raise AIServiceError("Anthropic API credits depleted. Add credits at console.anthropic.com to enable AI scoring.", 402) from e
-        raise AIServiceError("Could not analyze workout match. Please try again.", 502) from e
+    raw = _call_model(DEFAULT_MODEL, _MATCH_SYSTEM, [{"role": "user", "content": prompt}], 500, effort="low")
 
     try:
-        data = json.loads(_extract_json(_text_from_anthropic_content(response.content)))
+        data = json.loads(_extract_json(raw))
         return int(data["score"]), str(data["comment"])
     except Exception:
         return 75, f"Completed {actual_distance_km} km."

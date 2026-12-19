@@ -1,18 +1,12 @@
 from __future__ import annotations
 from datetime import date
-from typing import Optional, List, Literal
-from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Annotated, Optional, List, Literal
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from services.ai_models import ALLOWED_MODELS, DEFAULT_MODEL, current_model
 
 
-DEFAULT_MODEL = "claude-sonnet-4-6"
-ALLOWED_MODELS = {
-    "claude-opus-5",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5-20251001",
-    "gpt-4o",
-    "gpt-4o-mini",
-    "gpt-3.5-turbo",
-}
+# A model name, with retired models replaced by their successor.
+AIModel = Annotated[str, BeforeValidator(current_model)]
 
 
 # ---- Request ----
@@ -35,7 +29,7 @@ class PlanCreateRequest(BaseModel):
     age: Optional[int] = Field(None)
     height_cm: Optional[float] = Field(None)
     weight_kg: Optional[float] = Field(None)
-    ai_model: str = Field(DEFAULT_MODEL)
+    ai_model: AIModel = Field(DEFAULT_MODEL)
 
     @model_validator(mode="after")
     def check_plan_type_fields(self) -> "PlanCreateRequest":
@@ -115,7 +109,7 @@ class ChatMessage(BaseModel):
 class PlanChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
     history: List[ChatMessage] = []
-    ai_model: Optional[str] = Field(None, description="Override model; defaults to plan's stored model")
+    ai_model: Optional[AIModel] = Field(None, description="Override model; defaults to plan's stored model")
 
 
 class CoachChatRequest(PlanCreateRequest):
@@ -127,12 +121,12 @@ class CoachChatRequest(PlanCreateRequest):
 # ---- Plan assessment (planned vs actual) ----
 
 class AssessStartRequest(BaseModel):
-    ai_model: Optional[str] = Field(None, description="Override model; defaults to plan's stored model")
+    ai_model: Optional[AIModel] = Field(None, description="Override model; defaults to plan's stored model")
 
 class AssessReplyRequest(BaseModel):
     message: str = ""
     history: List[ChatMessage] = []
-    ai_model: Optional[str] = Field(None, description="Override model; defaults to plan's stored model")
+    ai_model: Optional[AIModel] = Field(None, description="Override model; defaults to plan's stored model")
 
 class AssessApplyRequest(BaseModel):
     revised_plan_data: dict
@@ -163,7 +157,7 @@ class PreviewChatRequest(BaseModel):
     schedule_description: str
     injuries: str = ""
     additional_notes: str = ""
-    ai_model: str = Field(DEFAULT_MODEL)
+    ai_model: AIModel = Field(DEFAULT_MODEL)
 
 
 class SavePreviewRequest(PlanCreateRequest):
@@ -309,7 +303,7 @@ class PlanOut(BaseModel):
     additional_notes: str
     plan_data: dict
     workouts: List[WorkoutOut]
-    ai_model: Optional[str] = None
+    ai_model: Optional[AIModel] = None
 
     model_config = {"from_attributes": True}
 

@@ -8,6 +8,7 @@ import GarminModal from "../../components/GarminModal";
 import IntervalsModal from "../../components/IntervalsModal";
 import GeneratingProgress from "../../components/GeneratingProgress";
 import { apiFetch, useRequireAuth } from "../../hooks/useAuth";
+import { AI_MODELS, DEFAULT_MODEL } from "../../lib/aiModels";
 import { DAY_NAMES, sortByDay } from "../../lib/week";
 import { alignWeeks, type DiffWeek, type DiffWorkout } from "./weekDiff";
 
@@ -78,15 +79,6 @@ function weekKey(dateStr: string): string {
   d.setDate(d.getDate() - d.getDay()); // d.getDay(): 0=Sun → subtract 0; 6=Sat → subtract 6
   return d.toISOString().slice(0, 10);
 }
-
-const AI_MODELS = [
-  { value: "claude-opus-5",              label: "Claude Opus 5",     badge: "Most capable",  provider: "Anthropic" },
-  { value: "claude-sonnet-4-6",         label: "Claude Sonnet 4.6", badge: "Balanced",       provider: "Anthropic" },
-  { value: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5",  badge: "Fast & cheap",   provider: "Anthropic" },
-  { value: "gpt-4o",                    label: "GPT-4o",            badge: "Most capable",   provider: "OpenAI"    },
-  { value: "gpt-4o-mini",               label: "GPT-4o mini",       badge: "Balanced",       provider: "OpenAI"    },
-  { value: "gpt-3.5-turbo",             label: "GPT-3.5 Turbo",     badge: "Fast & cheap",   provider: "OpenAI"    },
-];
 
 function isStaleGarminSession(msg: string) {
   return /session expired|reconnect|stale|401|403/i.test(msg);
@@ -187,7 +179,7 @@ export default function PlanDetailPage() {
       })
       .then(data => {
         setPlan(data);
-        setChatModel(data.ai_model ?? "claude-sonnet-4-6");
+        setChatModel(data.ai_model ?? DEFAULT_MODEL);
       })
       .catch(e => setError(e.message))
       .finally(() => setLoading(false));
@@ -596,7 +588,7 @@ export default function PlanDetailPage() {
     setAssessPreview(null);
     setAssessReady(false);
     setAssessError("");
-    if (!assessModel && plan) setAssessModel(plan.ai_model ?? "claude-sonnet-4-6");
+    if (!assessModel && plan) setAssessModel(plan.ai_model ?? DEFAULT_MODEL);
   };
 
   const handleAssessRun = async () => {
@@ -606,7 +598,7 @@ export default function PlanDetailPage() {
     try {
       const res = await apiFetch(`/plans/${id}/assess/start`, {
         method: "POST",
-        body: JSON.stringify({ ai_model: assessModel || plan?.ai_model || "claude-sonnet-4-6" }),
+        body: JSON.stringify({ ai_model: assessModel || plan?.ai_model || DEFAULT_MODEL }),
       });
       await processAssessSSE(res);
     } catch (err: unknown) {
@@ -636,7 +628,7 @@ export default function PlanDetailPage() {
         body: JSON.stringify({
           message: text,
           history,
-          ai_model: assessModel || plan?.ai_model || "claude-sonnet-4-6",
+          ai_model: assessModel || plan?.ai_model || DEFAULT_MODEL,
         }),
       });
       await processAssessSSE(res);
@@ -660,7 +652,7 @@ export default function PlanDetailPage() {
         body: JSON.stringify({
           message: "",
           history,
-          ai_model: assessModel || plan?.ai_model || "claude-sonnet-4-6",
+          ai_model: assessModel || plan?.ai_model || DEFAULT_MODEL,
         }),
       });
       await processAssessSSE(res);
@@ -1162,7 +1154,7 @@ export default function PlanDetailPage() {
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <select
-                    value={assessModel ?? chatModel ?? "claude-sonnet-4-6"}
+                    value={assessModel ?? chatModel ?? DEFAULT_MODEL}
                     onChange={e => setAssessModel(e.target.value)}
                     className="border border-amber-200 rounded-lg px-2 py-1 text-xs text-gray-600 focus:outline-none focus:ring-1 focus:ring-amber-400"
                   >
@@ -1666,7 +1658,7 @@ export default function PlanDetailPage() {
               </div>
               <div className="shrink-0">
                 <select
-                  value={chatModel ?? "claude-sonnet-4-6"}
+                  value={chatModel ?? DEFAULT_MODEL}
                   onChange={e => setChatModel(e.target.value)}
                   className="border border-gray-200 rounded-lg px-2 py-1 text-xs text-gray-600 focus:outline-none focus:ring-1 focus:ring-blue-400"
                 >
