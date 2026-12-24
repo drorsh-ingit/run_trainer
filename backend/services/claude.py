@@ -1038,8 +1038,9 @@ Score bands:
 - 40-59: significant deviation from plan
 - <40: major issues
 
-When "Planned steps" and "Strava laps" are provided, perform LAP-BY-LAP analysis:
-- Align each Strava lap to its corresponding planned step (by order, matching warmup/active/rest/cooldown progression)
+When "Planned steps" and "Laps" are provided, perform LAP-BY-LAP analysis:
+- Align each lap to its corresponding planned step (by order, matching warmup/active/rest/cooldown progression)
+- Watches also start a new lap every kilometer, so one long planned step can span several laps: judge those laps together
 - For interval workouts: compare each active lap's pace against that step's target pace range
 - For rest/recovery laps: verify the runner slowed down (don't penalize exact pace)
 - Warmup/cooldown laps: check they were in an appropriate easy zone
@@ -1138,7 +1139,7 @@ Actual activity:
                 f"pace {pace_str}/km, HR {hr}bpm, "
                 f"time {lap.get('moving_time', '?')}s{elev_str}{zones_str}"
             )
-        prompt += "\n\nStrava laps:\n" + "\n".join(lap_lines)
+        prompt += "\n\nLaps:\n" + "\n".join(lap_lines)
 
     raw = _call_model(DEFAULT_MODEL, _MATCH_SYSTEM, [{"role": "user", "content": prompt}], 500, effort="low")
 

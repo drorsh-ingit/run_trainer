@@ -4,6 +4,7 @@ Pure-logic helpers plus a DB-backed sync test that stubs the network fetch and
 the AI rescore so the matching/storage pipeline is exercised in isolation.
 """
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
@@ -75,7 +76,58 @@ def test_normalize_activity_falls_back_to_elapsed_time():
     assert n["moving_time"] == 900
 
 
+LAP = {"name": None, "distance": 200.0, "moving_time": 60, "average_speed": 3.3,
+       "average_heartrate": 140, "elevation_gain": 1.0}
+
+
+def test_fetch_laps_maps_steps_and_drops_stray_ones(monkeypatch):
+    def step(**kw):
+        return {"type": "WORK", "label": None, "distance": 200.0, "moving_time": 60, "average_speed": 3.3,
+                "average_heartrate": 140, "total_elevation_gain": 1.0, **kw}
+
+    seen = {}
+
+    def get(url, **kw):
+        seen["url"] = url
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"icu_intervals": [
+            step(), step(distance=3.1, moving_time=1), step(type="RECOVERY", distance=140.0, moving_time=120),
+            step(distance=None, moving_time=1)]})
+
+    monkeypatch.setattr(isvc._req, "get", get)
+    laps = isvc.fetch_laps("key", "i1")
+    assert seen["url"].endswith("/activity/i1/intervals")
+    assert laps == [dict(LAP, lap_index=1), dict(LAP, lap_index=2, distance=140.0, moving_time=120)]
+
+
+def test_fetch_laps_handles_a_run_without_steps(monkeypatch):
+    monkeypatch.setattr(isvc._req, "get", lambda *a, **k: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"icu_intervals": None}))
+    assert isvc.fetch_laps("key", "i1") == []
+
+
 # ── DB-backed sync ────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def lap_requests(monkeypatch):
+    """Serve two laps for any run, recording which runs were asked for."""
+    asked = []
+
+    def fake(api_key, activity_id):
+        asked.append(activity_id)
+        return [dict(LAP, lap_index=1), dict(LAP, lap_index=2)]
+
+    monkeypatch.setattr(isvc, "fetch_laps", fake)
+    import services.strava as ssvc
+    monkeypatch.setattr(ssvc, "rescore_plan_activities", lambda *a, **k: 0)
+    return asked
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def blocked(*a, **k):
+        raise AssertionError("tests must not call Intervals.icu")
+    monkeypatch.setattr(isvc._req, "get", blocked)
+
 
 @pytest.fixture
 def db():
@@ -126,7 +178,7 @@ def _raw(id_, day, dist_m, dtype="Run"):
     }
 
 
-def test_sync_matches_activities_and_marks_completed(db, monkeypatch):
+def test_sync_matches_activities_and_marks_completed(db, monkeypatch, lap_requests):
     user, plan, w1, w2 = _seed_plan(db)
     fake = [_raw("i1", 17, 8000), _raw("i2", 19, 7000), _raw("i9", 18, 5000, dtype="Ride")]
     monkeypatch.setattr(isvc, "fetch_activities_in_range", lambda *a, **k: fake)
@@ -152,7 +204,8 @@ def test_sync_matches_activities_and_marks_completed(db, monkeypatch):
 
     r1 = next(r for r in rows if r.strava_activity_id == "i1")
     assert r1.actual_distance_km == 8.0
-    assert r1.streams_data == {"hr_zones": [4, 83, 12, 0, 0]}
+    assert r1.streams_data["hr_zones"] == [4, 83, 12, 0, 0]
+    assert [lap["lap_index"] for lap in r1.streams_data["laps"]] == [1, 2]
 
 
 def test_sync_excludes_ignored_activities(db, monkeypatch):
@@ -192,3 +245,30 @@ def test_sync_raises_when_not_connected(db):
     user, plan, _, _ = _seed_plan(db, connected=False)
     with pytest.raises(ValueError, match="not connected"):
         isvc.sync_plan_activities(plan.id, user.id, db)
+
+
+def test_steps_are_fetched_once_and_only_for_matched_runs(db, monkeypatch, lap_requests):
+    user, plan, w1, w2 = _seed_plan(db)
+    monkeypatch.setattr(isvc, "fetch_activities_in_range",
+                        lambda *a, **k: [_raw("i1", 17, 8000), _raw("i5", 30, 6000)])
+    isvc.sync_plan_activities(plan.id, user.id, db)
+    isvc.sync_plan_activities(plan.id, user.id, db)
+
+    assert lap_requests == ["i1"]
+    row = db.query(WorkoutActivity).filter_by(strava_activity_id="i1").one()
+    assert len(row.streams_data["laps"]) == 2
+
+
+def test_sync_survives_missing_steps(db, monkeypatch, lap_requests):
+    user, plan, w1, w2 = _seed_plan(db)
+    monkeypatch.setattr(isvc, "fetch_activities_in_range", lambda *a, **k: [_raw("i1", 17, 8000)])
+
+    def fail(*a):
+        raise RuntimeError("HTTP 500")
+    monkeypatch.setattr(isvc, "fetch_laps", fail)
+
+    result = isvc.sync_plan_activities(plan.id, user.id, db)
+
+    assert result["synced"] == 1 and len(result["errors"]) == 1
+    row = db.query(WorkoutActivity).filter_by(plan_id=plan.id).one()
+    assert row.workout_id == w1.id and row.streams_data == {"hr_zones": [4, 83, 12, 0, 0]}

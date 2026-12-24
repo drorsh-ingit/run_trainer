@@ -1,3 +1,4 @@
+import logging
 from datetime import date as date_type, datetime, timedelta
 
 import requests as _req
@@ -5,7 +6,12 @@ from sqlalchemy.orm import Session
 
 from services.garmin import encrypt_str, decrypt_str, _fix_step_durations, _assign_activities_to_workouts
 
+logger = logging.getLogger(__name__)
+
 BASE_URL = "https://intervals.icu/api/v1"
+
+# Stopping the watch leaves a stray lap of a second or two at the end of a run.
+_MIN_LAP_SECONDS = 5
 
 
 def _auth(api_key: str) -> tuple:
@@ -141,6 +147,29 @@ def fetch_activities_in_range(
     return data if isinstance(data, list) else []
 
 
+def fetch_laps(api_key: str, activity_id: str) -> list[dict]:
+    """Return the run split into the steps recorded on the watch, in the shape Strava laps use."""
+    resp = _req.get(f"{BASE_URL}/activity/{activity_id}/intervals", auth=_auth(api_key), timeout=30)
+    resp.raise_for_status()
+    # Intervals' own WORK/RECOVERY label is ignored: it marks walk breaks as WORK.
+    steps = [
+        i for i in resp.json().get("icu_intervals") or []
+        if i.get("distance") and (i.get("moving_time") or 0) >= _MIN_LAP_SECONDS
+    ]
+    return [
+        {
+            "lap_index": n,
+            "name": i.get("label"),
+            "distance": i["distance"],
+            "moving_time": i["moving_time"],
+            "average_speed": i.get("average_speed"),
+            "average_heartrate": i.get("average_heartrate"),
+            "elevation_gain": i.get("total_elevation_gain"),
+        }
+        for n, i in enumerate(steps, 1)
+    ]
+
+
 def _is_run(activity: dict) -> bool:
     return "run" in (activity.get("type") or "").lower()
 
@@ -222,6 +251,13 @@ def sync_plan_activities(plan_id: int, user_id: int, db: Session) -> dict:
     }
     run_activities = [a for a in run_activities if a["id"] not in ignored_ids]
 
+    # A finished run's steps don't change, so keep the ones already fetched
+    saved_laps = {
+        r.strava_activity_id: r.streams_data["laps"] for r in
+        db.query(WorkoutActivity).filter(WorkoutActivity.plan_id == plan_id).all()
+        if r.streams_data and r.streams_data.get("laps")
+    }
+
     # Clear all previous activity records for this plan (matched and unmatched)
     db.query(WorkoutActivity).filter(WorkoutActivity.plan_id == plan_id).delete(synchronize_session=False)
     for w in workouts:
@@ -238,6 +274,14 @@ def sync_plan_activities(plan_id: int, user_id: int, db: Session) -> dict:
         hr_zones = _collapse_hr_zones(act.get("hr_zone_times"))
         workout_id = matched_by_act_id.get(act["id"])
 
+        laps = saved_laps.get(act["id"])
+        if workout_id and not laps:
+            try:
+                laps = fetch_laps(api_key, act["id"])
+            except Exception as e:
+                logger.warning("Could not fetch steps for Intervals.icu activity %s: %s", act["id"], e)
+                errors.append(f"Could not fetch the steps of activity {act['id']}")
+
         row = WorkoutActivity(plan_id=plan_id, workout_id=workout_id)
         db.add(row)
         row.strava_activity_id = act["id"]
@@ -246,7 +290,8 @@ def sync_plan_activities(plan_id: int, user_id: int, db: Session) -> dict:
         row.actual_duration_sec = int(act.get("moving_time") or 0)
         row.average_hr = act.get("average_heartrate")
         row.average_speed_ms = act.get("average_speed")
-        row.streams_data = {"hr_zones": hr_zones} if hr_zones else None
+        streams = {"hr_zones": hr_zones, "laps": laps}
+        row.streams_data = {k: v for k, v in streams.items() if v} or None
         try:
             row.start_date = datetime.fromisoformat(act["startTimeLocal"])
         except Exception:

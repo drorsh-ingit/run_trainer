@@ -127,3 +127,14 @@ Not verified: production Postgres. Workouts already pushed to Garmin/Intervals k
 Every request type run for real on scratch data: adjust, assess, build and coach start on both
 models, plus match scoring and workout steps on Sonnet 5.5. Dropdowns checked in the browser.
 Not verified: a 46-week plan on the new models.
+
+## Intervals.icu: pull each run's steps (2026-12-24)
+- [x] `fetch_laps` saves the watch's steps for every matched run; drops stray laps under 5 s
+- [x] Steps are fetched once per run and reused on later pulls
+- [x] A failed steps request doesn't fail the pull; it is retried on the next one
+- [x] Scoring prompt: auto-laps can split one planned step into several
+
+### Review
+Pulled 23 real runs into a database copy. Scored a real fartlek three times each way against a
+matching plan: 60-62 without steps, 82-86 with. Laps checked in the browser.
+Known gap: one run has no distance in Intervals.icu and shows as 0.0 km.
