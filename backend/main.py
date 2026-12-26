@@ -57,9 +57,11 @@ renumber_monday_plans()
 
 app = FastAPI(title="Run Trainer API", version="0.1.0")
 
+ALLOWED_ORIGINS = [settings.frontend_url, "http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_url, "http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -69,7 +71,12 @@ app.add_middleware(
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.error("Unhandled error on %s %s: %s\n%s", request.method, request.url.path, exc, traceback.format_exc())
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    # This runs outside the CORS middleware. Without these headers the browser hides the response
+    # and the page can only say "Load failed".
+    origin = request.headers.get("origin")
+    headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
+               "Vary": "Origin"} if origin in ALLOWED_ORIGINS else {}
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"}, headers=headers)
 
 app.include_router(auth.router)
 app.include_router(plans.router)

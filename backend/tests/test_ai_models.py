@@ -38,7 +38,7 @@ def test_requests_and_saved_plans_naming_a_retired_model_are_upgraded():
 def fake_api(monkeypatch):
     """Captures the request and returns whatever response the test sets."""
     api = SimpleNamespace(request=None, response=SimpleNamespace(
-        stop_reason="end_turn", stop_details=None, content=[SimpleNamespace(type="text", text="hi")]))
+        stop_reason="end_turn", stop_details=None, usage=SimpleNamespace(input_tokens=1, output_tokens=2), content=[SimpleNamespace(type="text", text="hi")]))
 
     @contextmanager
     def stream(**kwargs):

@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 import re
 from datetime import date
 import anthropic
@@ -135,6 +136,7 @@ def _call_model(model: str, system: str, messages: list[dict], max_tokens: int, 
         return content
     else:
         client = _get_client()
+        started = time.monotonic()
         try:
             # Stream and reassemble: the SDK rejects non-streaming requests whose
             # max_tokens could exceed the 10-min server timeout (plan generation
@@ -167,6 +169,8 @@ def _call_model(model: str, system: str, messages: list[dict], max_tokens: int, 
         except anthropic.APIError as e:
             logger.error("Anthropic API error: %s", e)
             raise AIServiceError("AI service error. Please try again later.", 502) from e
+        logger.info("%s answered in %.0fs (%d tokens in, %d out, %s)", model, time.monotonic() - started,
+                    response.usage.input_tokens, response.usage.output_tokens, response.stop_reason)
         if response.stop_reason == "max_tokens":
             logger.error("Anthropic response truncated (model=%s, max_tokens=%d)", model, max_tokens)
             raise AIServiceError("The AI's answer was too long to finish. Please try again.", 502)

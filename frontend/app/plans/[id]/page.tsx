@@ -9,6 +9,7 @@ import IntervalsModal from "../../components/IntervalsModal";
 import GeneratingProgress from "../../components/GeneratingProgress";
 import { apiFetch, useRequireAuth } from "../../hooks/useAuth";
 import { AI_MODELS, DEFAULT_MODEL } from "../../lib/aiModels";
+import { readAiEvents } from "../../lib/aiStream";
 import { DAY_NAMES, sortByDay } from "../../lib/week";
 import { alignWeeks, type DiffWeek, type DiffWorkout } from "./weekDiff";
 
@@ -59,6 +60,16 @@ type Plan = {
 };
 
 type ChatMsg = { role: "user" | "assistant"; content: string; isPlanUpdate?: boolean; isStatus?: boolean };
+
+/** The conversation after an AI event: a status updates the placeholder, anything else replaces it. */
+function withAiReply(messages: ChatMsg[], type: string, message: string): ChatMsg[] {
+  if (type === "status") return messages.map(m => (m.isStatus ? { ...m, content: message } : m));
+  const settled = messages.filter(m => !m.isStatus);
+  if (type === "error") return settled;
+  return [...settled, {
+    role: "assistant", content: message, ...(type.startsWith("plan") && { isPlanUpdate: true }),
+  }];
+}
 
 const WORKOUT_COLORS: Record<string, string> = {
   easy: "bg-green-100 text-green-800",
@@ -534,52 +545,15 @@ export default function PlanDetailPage() {
       setAssessError(typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : `HTTP ${res.status}`);
       return;
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
     setAssessMessages(prev => [...prev, { role: "assistant", content: "Analyzing…", isStatus: true }]);
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() ?? "";
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        try {
-          const evt = JSON.parse(line.slice(6));
-          if (evt.type === "status") {
-            setAssessMessages(prev => {
-              const next = [...prev];
-              const last = next[next.length - 1];
-              if (last?.isStatus) next[next.length - 1] = { ...last, content: evt.message };
-              return next;
-            });
-          } else if (evt.type === "question") {
-            setAssessMessages(prev => {
-              const next = prev.filter(m => !m.isStatus);
-              return [...next, { role: "assistant", content: evt.message }];
-            });
-          } else if (evt.type === "ready") {
-            setAssessReady(true);
-            setAssessMessages(prev => {
-              const next = prev.filter(m => !m.isStatus);
-              return [...next, { role: "assistant", content: evt.message }];
-            });
-          } else if (evt.type === "plan_preview") {
-            setAssessPreview(evt.revised_future_plan);
-            setAssessMessages(prev => {
-              const next = prev.filter(m => !m.isStatus);
-              return [...next, { role: "assistant", content: evt.message, isPlanUpdate: true }];
-            });
-          } else if (evt.type === "error") {
-            setAssessError(evt.message);
-            setAssessMessages(prev => prev.filter(m => !m.isStatus));
-          }
-        } catch { /* ignore malformed */ }
-      }
-    }
+    await readAiEvents(res, id, apiFetch, evt => {
+      const message = String(evt.message ?? "");
+      if (evt.type === "error") setAssessError(message);
+      if (evt.type === "ready") setAssessReady(true);
+      if (evt.type === "plan_preview") setAssessPreview(evt.revised_future_plan as Record<string, unknown>);
+      setAssessMessages(prev => withAiReply(prev, evt.type, message));
+    });
   };
 
   const handleAssessStart = () => {
@@ -731,47 +705,14 @@ export default function PlanDetailPage() {
         return;
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      // Add a placeholder status message that we'll update live
       setMessages(prev => [...prev, { role: "assistant", content: "Thinking…", isStatus: true }]);
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          try {
-            const evt = JSON.parse(line.slice(6));
-            if (evt.type === "status") {
-              setMessages(prev => {
-                const next = [...prev];
-                const last = next[next.length - 1];
-                if (last?.isStatus) next[next.length - 1] = { ...last, content: evt.message };
-                return next;
-              });
-            } else if (evt.type === "question") {
-              setMessages(prev => {
-                const next = prev.filter(m => !m.isStatus);
-                return [...next, { role: "assistant", content: evt.message }];
-              });
-            } else if (evt.type === "plan") {
-              setPlan(evt.plan);
-              setMessages(prev => {
-                const next = prev.filter(m => !m.isStatus);
-                return [...next, { role: "assistant", content: evt.message, isPlanUpdate: true }];
-              });
-            } else if (evt.type === "error") {
-              setChatError(evt.message);
-              setMessages(prev => prev.filter(m => !m.isStatus));
-            }
-          } catch { /* ignore malformed */ }
-        }
-      }
+      await readAiEvents(res, id, apiFetch, evt => {
+        const message = String(evt.message ?? "");
+        if (evt.type === "error") setChatError(message);
+        if (evt.type === "plan") setPlan(evt.plan as Plan);
+        setMessages(prev => withAiReply(prev, evt.type, message));
+      });
     } catch (err: unknown) {
       setChatError(err instanceof Error ? err.message : "Something went wrong");
       setMessages(prev => prev.filter(m => !m.isStatus));

@@ -138,3 +138,18 @@ Not verified: a 46-week plan on the new models.
 Pulled 23 real runs into a database copy. Scored a real fartlek three times each way against a
 matching plan: 60-62 without steps, 82-86 with. Laps checked in the browser.
 Known gap: one run has no distance in Intervals.icu and shows as 0.0 km.
+
+## Adjust Plan: "Load failed" on the phone (2026-12-26)
+Production logs, 2026-12-25 12:58 and 22:37: an iPhone's connection to `/plans/7/chat` dropped after
+62s and 32s while the AI was still working. The finished answer was thrown away.
+- [x] `services/jobs.py`: adjust and re-assess finish on the server and keep their result for an hour
+- [x] `lib/aiStream.ts`: the page reconnects and picks up the result; keeps the screen on meanwhile
+- [x] One change at a time per plan, so a retry can't apply the same change twice
+- [x] Unexpected server errors now carry CORS headers, so the page can show them
+- [x] Each AI request logs start, disconnect, finish and pickup, plus model time and tokens
+
+### Review
+Real 46-week adjustment (118s) with the connection cut at 16s: the page recovered and the plan was
+saved correctly. Re-assess recovered from a cut at 3s.
+Not covered: creating a new plan still loses its answer if the connection drops. Jobs live in memory,
+so a deploy in the middle of a change still loses it.

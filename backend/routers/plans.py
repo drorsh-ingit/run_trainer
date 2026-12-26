@@ -1,8 +1,5 @@
 import json
 import logging
-import queue
-import time
-import threading
 from datetime import date, timedelta
 from typing import Generator
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,6 +12,7 @@ from schemas import ClaudePlanResponse, PlanChatRequest, CoachChatRequest
 from schemas import AssessStartRequest, AssessReplyRequest, AssessApplyRequest
 from services.claude import generate_plan, chat_plan_revision, start_coaching_session, continue_coaching_chat, build_coached_plan, generate_steps_for_workouts
 from services.claude import assess_plan_chat, assess_build_plan, _build_comparison_context, AIServiceError
+from services import jobs
 from services.ai_models import current_model
 from services.auth import get_current_user
 from services.weeks import new_plan_dates, next_week_start, plan_week_1_start, scheduled_date, week_number_on
@@ -618,8 +616,21 @@ def delete_plan(plan_id: int, db: Session = Depends(get_db), current_user: User 
     db.commit()
 
 
-def _chat_sse(data: dict) -> str:
-    return f"data: {json.dumps(data)}\n\n"
+def _job_response(job: jobs.Job, status: str) -> StreamingResponse:
+    return StreamingResponse(jobs.stream(job, status), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/{plan_id}/jobs/{job_id}")
+def job_result(plan_id: int, job_id: str, current_user: User = Depends(get_current_user)):
+    """The outcome of an AI job whose connection dropped before it finished."""
+    job = jobs.get(job_id, plan_id, current_user.id)
+    if not job:
+        raise HTTPException(status_code=404, detail="This request is no longer available. Please try again.")
+    if not job.done.is_set():
+        return {"done": False, "event": None}
+    job.log("result picked up after a disconnect")
+    return {"done": True, "event": job.result}
 
 
 def _plan_to_context_request(plan: TrainingPlan) -> PlanCreateRequest:
@@ -657,79 +668,36 @@ def chat_adjust(
         raise HTTPException(status_code=403, detail="Not authorized")
 
     req = _plan_to_context_request(plan)
-    # Needs plan.workouts (lazy-loaded), so build it here while the request session is open.
+    # Read everything off the ORM here: the request's session is closed while the job runs.
     calendar = _plan_calendar(plan, date.today())
+    plan_data = plan.plan_data
+    model = current_model(body.ai_model or plan.ai_model)
 
-    def stream() -> Generator[str, None, None]:
-        yield _chat_sse({"type": "status", "message": "Thinking…"})
-
-        # Run the (slow, blocking) model call on a worker thread so we can emit SSE heartbeats
-        # while we wait. Without periodic bytes the browser can idle-timeout the streaming fetch
-        # mid-call and surface a network error ("Load failed" in Safari).
-        # NB: read everything the worker needs off the ORM `plan` here, on the request thread —
-        # SQLAlchemy sessions are not thread-safe, and touching `plan.plan_data` from the worker
-        # detaches the instance ("not persistent within this Session") before the later save.
-        model = current_model(body.ai_model or plan.ai_model)
-        plan_data = plan.plan_data
-        result_q: queue.Queue = queue.Queue(maxsize=1)
-
-        def _work():
-            try:
-                result_q.put(("ok", chat_plan_revision(plan_data, req, body.history, body.message, model=model, calendar=calendar)))
-            except Exception as e:  # surfaced to the client as an error event
-                result_q.put(("error", str(e)))
-
-        worker = threading.Thread(target=_work, daemon=True)
-        worker.start()
-
-        while True:
-            try:
-                status, payload = result_q.get(timeout=10)
-                break
-            except queue.Empty:
-                yield ": keepalive\n\n"  # SSE comment — ignored by the client, keeps the socket warm
-
-        if status == "error":
-            yield _chat_sse({"type": "error", "message": payload})
-            return
-        result = payload
-
+    def work() -> dict:
+        result = chat_plan_revision(plan_data, req, body.history, body.message, model=model, calendar=calendar)
         if result["type"] == "question":
-            yield _chat_sse({"type": "question", "message": result["message"]})
-            return
+            return {"type": "question", "message": result["message"]}
 
-        yield _chat_sse({"type": "status", "message": "Updating your plan…"})
-        # Persist on a fresh session. The request-scoped `db` from Depends(get_db) is closed when
-        # the endpoint function returns, which happens BEFORE this generator streams — reusing it
-        # here fails with "Instance ... is not persistent within this Session".
-        from schemas import PlanOut
-        revised = result["plan"]
-        save_db = SessionLocal()
-        try:
+        with SessionLocal() as save_db:
             saved = save_db.query(TrainingPlan).filter(TrainingPlan.id == plan_id).first()
             if saved is None:
-                yield _chat_sse({"type": "error", "message": "Plan no longer exists."})
-                return
-            _apply_revised_weeks(save_db, saved, revised, date.today(), replace_summary=True)
-            save_db.commit()
+                return {"type": "error", "message": "Plan no longer exists."}
+            try:
+                _apply_revised_weeks(save_db, saved, result["plan"], date.today(), replace_summary=True)
+                save_db.commit()
+            except Exception as e:
+                logger.exception("Failed to save revised plan %s", plan_id)
+                return {"type": "error", "message": f"Couldn't save the revised plan: {e}"}
             save_db.refresh(saved)
-            payload_plan = PlanOut.model_validate(saved).model_dump(mode="json")
-        except Exception as e:
-            save_db.rollback()
-            logging.exception("Failed to save revised plan %s", plan_id)
-            yield _chat_sse({"type": "error", "message": f"Couldn't save the revised plan: {e}"})
-            return
-        finally:
-            save_db.close()
+            revised = PlanOut.model_validate(saved).model_dump(mode="json")
+        return {"type": "plan", "message": result["message"], "plan": revised}
 
-        yield _chat_sse({
-            "type": "plan",
-            "message": result["message"],
-            "plan": payload_plan,
-        })
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    try:
+        job = jobs.start("adjust", plan_id, current_user.id, work, exclusive=True)
+    except jobs.JobRunning:
+        raise HTTPException(status_code=409, detail="Your previous change is still being worked on. "
+                                                    "Reload the page in a minute to see it.")
+    return _job_response(job, "Thinking…")
 
 
 def _load_plan_for_assess(plan_id: int, db: Session, current_user: User) -> TrainingPlan:
@@ -791,6 +759,17 @@ def _assess_data(plan_id: int, plan: TrainingPlan, db: Session):
     return comparison, future_plan, plan_context
 
 
+def _assess_chat_job(plan: TrainingPlan, body, history: list, message: str, db: Session, current_user: User) -> jobs.Job:
+    comparison, future_plan, plan_context = _assess_data(plan.id, plan, db)
+    model = current_model(body.ai_model or plan.ai_model)
+
+    def work() -> dict:
+        result = assess_plan_chat(comparison, future_plan, plan_context, history=history, message=message, model=model)
+        return {"type": "ready" if result["type"] == "ready" else "question", "message": result["message"]}
+
+    return jobs.start("assess", plan.id, current_user.id, work)
+
+
 @router.post("/{plan_id}/assess/start")
 def assess_start(
     plan_id: int,
@@ -799,29 +778,8 @@ def assess_start(
     current_user: User = Depends(get_current_user),
 ):
     plan = _load_plan_for_assess(plan_id, db, current_user)
-    comparison, future_plan, plan_context = _assess_data(plan_id, plan, db)
-
-    def stream() -> Generator[str, None, None]:
-        yield _chat_sse({"type": "status", "message": "Analyzing your training…"})
-        try:
-            model = current_model(body.ai_model or plan.ai_model)
-            result = assess_plan_chat(
-                comparison, future_plan, plan_context,
-                history=[],
-                message="Please assess my plan adherence and suggest adjustments to the remaining weeks.",
-                model=model,
-            )
-        except Exception as e:
-            yield _chat_sse({"type": "error", "message": str(e)})
-            return
-
-        if result["type"] == "ready":
-            yield _chat_sse({"type": "ready", "message": result["message"]})
-        else:
-            yield _chat_sse({"type": "question", "message": result["message"]})
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    message = "Please assess my plan adherence and suggest adjustments to the remaining weeks."
+    return _job_response(_assess_chat_job(plan, body, [], message, db, current_user), "Analyzing your training…")
 
 
 @router.post("/{plan_id}/assess/reply")
@@ -832,29 +790,7 @@ def assess_reply(
     current_user: User = Depends(get_current_user),
 ):
     plan = _load_plan_for_assess(plan_id, db, current_user)
-    comparison, future_plan, plan_context = _assess_data(plan_id, plan, db)
-
-    def stream() -> Generator[str, None, None]:
-        yield _chat_sse({"type": "status", "message": "Thinking…"})
-        try:
-            model = current_model(body.ai_model or plan.ai_model)
-            result = assess_plan_chat(
-                comparison, future_plan, plan_context,
-                history=body.history,
-                message=body.message,
-                model=model,
-            )
-        except Exception as e:
-            yield _chat_sse({"type": "error", "message": str(e)})
-            return
-
-        if result["type"] == "ready":
-            yield _chat_sse({"type": "ready", "message": result["message"]})
-        else:
-            yield _chat_sse({"type": "question", "message": result["message"]})
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_response(_assess_chat_job(plan, body, body.history, body.message, db, current_user), "Thinking…")
 
 
 @router.post("/{plan_id}/assess/build")
@@ -867,47 +803,13 @@ def assess_build(
     """Build the revised plan after Q&A is complete. This is the slow step."""
     plan = _load_plan_for_assess(plan_id, db, current_user)
     comparison, future_plan, plan_context = _assess_data(plan_id, plan, db)
+    model = current_model(body.ai_model or plan.ai_model)
 
-    def stream() -> Generator[str, None, None]:
-        yield _chat_sse({"type": "status", "message": "Building revised plan…"})
+    def work() -> dict:
+        revised = assess_build_plan(comparison, future_plan, plan_context, history=body.history, model=model)
+        return {"type": "plan_preview", "message": revised.summary, "revised_future_plan": revised.model_dump()}
 
-        model = current_model(body.ai_model or plan.ai_model)
-        from schemas import ChatMessage
-        chat_history = [ChatMessage(role=m.role, content=m.content) for m in body.history]
-
-        result: list = [None]
-        error: list = [None]
-
-        def run_build():
-            try:
-                result[0] = assess_build_plan(
-                    comparison, future_plan, plan_context,
-                    history=chat_history,
-                    model=model,
-                )
-            except Exception as e:
-                error[0] = e
-
-        t = threading.Thread(target=run_build)
-        t.start()
-
-        while t.is_alive():
-            t.join(timeout=15)
-            if t.is_alive():
-                yield ": keepalive\n\n"
-
-        if error[0]:
-            yield _chat_sse({"type": "error", "message": str(error[0])})
-            return
-
-        yield _chat_sse({
-            "type": "plan_preview",
-            "message": result[0].summary,
-            "revised_future_plan": result[0].model_dump(),
-        })
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_response(jobs.start("assess build", plan_id, current_user.id, work), "Building revised plan…")
 
 
 @router.post("/{plan_id}/assess/apply", response_model=PlanOut)
